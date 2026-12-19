@@ -1,0 +1,26 @@
+# Настройки, авторизация и история
+*.env
+*.env.*
+.env*
+!bot.env.example
+.chatik/
+.codex/
+codex/
+.telegram-codex/
+auth.json
+sessions/
+*.jsonl
+*.sqlite*
+*.db
+*.log*
+
+# Локальная среда и результаты проверок
+python/
+.venv/
+__pycache__/
+*.py[cod]
+tmp/
+backup*/
+*.zip
+.DS_Store
+._*
