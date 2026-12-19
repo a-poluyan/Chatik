@@ -104,14 +104,13 @@ def usage(db, ids, admin, cwd):
         windows = []
         for key in ("primary", "secondary"):
             w = limits.get(key)
-            if w and w.get("usedPercent") is not None:
+            if w and w.get("resetsAt"):
                 minutes = w.get("windowDurationMins")
                 title = {300: "5 часов", 10080: "Неделя"}.get(minutes, f"{minutes} мин" if minutes else "Лимит")
-                reset = datetime.fromtimestamp(w["resetsAt"]).astimezone().strftime("%d.%m %H:%M UTC%z") if w.get("resetsAt") else ""
-                windows.append(f"{title} · использовано {w['usedPercent']}%" + (f" · сброс {reset}" if reset else ""))
-        lines.extend(windows or ["Нет данных о лимитах."])
+                reset = datetime.fromtimestamp(w["resetsAt"]).astimezone().strftime("%d.%m %H:%M UTC%z")
+                windows.append(f"{title} · сброс {reset}")
+        lines.extend(windows or ["Нет данных о времени сброса."])
     except Exception as exc:
         logging.warning("Лимиты недоступны. %s", type(exc).__name__)
         lines.append("Сейчас лимиты недоступны.")
-    lines.append("Процент только для Chatik Codex не сообщает.")
     return "\n".join(lines)

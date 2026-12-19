@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from email import policy
@@ -44,92 +45,115 @@ class BotTests(unittest.TestCase):
         return Path(tempfile.mkdtemp(prefix="telegram-python-", dir=tmp))
 
     @patch("bot.run_codex")
-    def test_personal_memory(self, ask):
+    def test_upgrade_existing_thread(self, ask):
+        root = self.workspace()
+        db = sqlite3.connect(root / "dialogs.sqlite")
+        db.execute("CREATE TABLE dialogs(uid INTEGER PRIMARY KEY,folder TEXT,thread TEXT,last_message INTEGER,pending TEXT)")
+        db.execute("INSERT INTO dialogs VALUES(10,'old','previous',1,NULL)")
+        db.commit()
+        db.close()
+        app = bot.Bot(root, {10}, Mock())
+        self.addCleanup(app.db.close)
+        ask.side_effect = [codex_cli.CodexNotice("offline"), ("previous", {"text": "ok"}, 2),
+                           ("previous", {"text": "ok"}, 3)]
+        for mid in (2, 3, 4):
+            app.handle(message(10, mid, text="продолжай"))
+            self.assertEqual(ask.call_args.args[1], "previous")
+        self.assertEqual([c.args[3].get("upgrade_memory", False) for c in ask.call_args_list], [True, True, False])
+
+    @patch("bot.run_codex")
+    def test_contextual_memory(self, ask):
         tg, root = Mock(), self.workspace()
         app = bot.Bot(root, {10, 20}, tg, admin_id=10)
-        ask.side_effect = lambda cwd, tid, inputs, opts: (tid or cwd.name, {"text": "ok"}, 10)
 
-        def send(uid, mid, text):
+        def send(uid, mid, text, action=None, index=0, note="", answer=""):
+            changes = [{"action": action, "id": index, "text": note}] if action else []
+            ask.side_effect = lambda cwd, tid, *_: (tid or cwd.name, {"text": answer, "memory": changes}, 10)
+            count = ask.call_count
             app.handle(message(uid, mid, text=text))
-            return tg.send.call_args.args[1]
+            self.assertEqual(ask.call_count, count + 1)
+            if uid in app.offers:
+                preview = tg.call.call_args.kwargs
+                self.assertEqual(preview["chat_id"], uid)
+                return [b["callback_data"] for b in preview["reply_markup"]["inline_keyboard"][0]]
 
-        def sent_notes():
-            return json.loads(ask.call_args.args[2][0]["text"].split("\n", 1)[1])
+        def click(uid, data):
+            app.callback({"from": {"id": uid}, "message": message(uid, 99), "id": "test", "data": data})
 
-        send(10, 1, "Запомни, что я люблю острое")
-        send(20, 1, "Запомни: Без перца")
-        overview = send(10, 2, "Что ты помнишь обо мне?")
-        self.assertIn("1. я люблю острое", overview)
-        self.assertNotIn("перца", overview)
-        self.assertIn("1. Без перца", send(20, 2, "Что помнишь?"))
-        self.assertFalse(ask.called)
-        self.assertEqual(app.db.execute("SELECT count(*) FROM usage").fetchone()[0], 0)
-        send(10, 4, "Что приготовить?")
-        self.assertEqual(sent_notes(), {"1": "я люблю острое"})
-        thread = ask.call_args.args[0].name
-        send(20, 3, "А мне?")
-        self.assertEqual(sent_notes(), {"1": "Без перца"})
+        def notes(uid):
+            row = app.db.execute("SELECT notes FROM memory WHERE uid=?", (uid,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+        send(20, 1, "Предложи два напитка", answer="1. Чай. 2. Кофе с молоком.")
+        yes, no = send(20, 2, "Оставь мне на будущее второй вариант", "add", note="Кофе с молоком")
+        self.assertIn("Кофе с молоком", tg.call.call_args.kwargs["text"])
+        self.assertFalse(notes(20))
+        click(10, yes)
+        self.assertFalse(notes(10) or notes(20))
+        click(20, yes)
+        click(20, yes)
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(notes(20), {"1": "Кофе с молоком"})
+        send(10, 1, "Что обо мне сохранилось?", "show")
+        self.assertEqual(ask.call_args.args[2], [{"type": "text", "text": "Что обо мне сохранилось?"}])
+        self.assertNotIn("Кофе", tg.send.call_args.args[1])
+        yes, no = send(20, 3, "Поправка, без молока", "replace", 1, "Чёрный кофе")
+        self.assertIn("Кофе с молоком", ask.call_args.args[2][0]["text"])
+        click(20, no)
+        click(20, yes)
+        self.assertEqual(notes(20), {"1": "Кофе с молоком"})
+        yes, _ = send(20, 4, "Всё-таки измени", "replace", 1, "Чёрный кофе")
+        click(20, yes)
+        self.assertEqual(notes(20), {"1": "Чёрный кофе"})
+        yes, _ = send(20, 5, "Хочу начать с чистого листа", "new_chat")
+        click(20, yes)
         app.db.close()
-        app = bot.Bot(root, {20, 10}, tg, admin_id=10)
+        app = bot.Bot(root, {10, 20}, tg, admin_id=10)
         self.addCleanup(app.db.close)
-        send(10, 5, "Ещё")
-        self.assertEqual(ask.call_args.args[1:3], (thread, [{"type": "text", "text": "Ещё"}]))
-        send(10, 6, "Начни новый диалог")
-        send(10, 7, "Мои предпочтения?")
+        send(20, 6, "Какие у меня предпочтения?", "show")
         self.assertIsNone(ask.call_args.args[1])
-        self.assertEqual(sent_notes(), {"1": "я люблю острое"})
-        send(10, 8, "Запомни: Люблю рис")
-        self.assertIn("несколько записей", send(10, 9, "Забудь про люблю"))
-        send(10, 10, "Забудь про острое")
-        send(10, 11, "Что осталось?")
-        self.assertEqual(sent_notes(), {"2": "Люблю рис"})
-        self.assertIn("1. Без перца", send(20, 4, "Что ты обо мне помнишь?"))
-        send(10, 12, "Забудь запись 2")
-        send(10, 13, "Теперь?")
-        self.assertEqual(sent_notes(), {})
-        send(10, 14, "/new")
-        send(10, 15, "Привет")
-        self.assertEqual(ask.call_args.args[2], [{"type": "text", "text": "Привет"}])
+        self.assertIn("Чёрный кофе", ask.call_args.args[2][0]["text"])
+        self.assertIn("Чёрный кофе", tg.send.call_args.args[1])
+        stale, _ = send(20, 7, "Убери мои предпочтения по напиткам", "forget", 1)
+        self.assertEqual(len(ask.call_args.args[2]), 1)
+        send(20, 8, "Передумал", answer="Хорошо")
+        click(20, stale)
+        self.assertEqual(notes(20), {"1": "Чёрный кофе"})
+        yes, _ = send(20, 9, "Можешь больше не держать это в памяти?", "forget", 1)
+        click(20, yes)
+        self.assertEqual(notes(20), {})
+        send(20, 10, "Привет", answer="Привет")
+        self.assertIn("{}", ask.call_args.args[2][0]["text"])
 
     @patch("bot.run_codex")
     def test_memory_requires_direct_request(self, ask):
         tg = Mock()
         app = bot.Bot(self.workspace(), {10, 20}, tg, 10)
         self.addCleanup(app.db.close)
-        for msg in (message(30, 1), message(10, 1, chat={"id": 20, "type": "private"}),
-                    message(10, 1, chat={"id": 10, "type": "group"})):
-            app.handle(dict(msg, text="Запомни чужое"))
-        self.assertFalse(tg.mock_calls)
-        app.handle(message(10, 1, text="Запомни чужое", forward_origin={"type": "user"}))
-        app.handle(message(10, 2, text="Запомни, что чужое", via_bot={"id": 5}))
-        app.handle(message(10, 3, text="Запомни " + "x" * (bot.MEMORY_LIMIT + 1)))
-        self.assertFalse(ask.called)
-        tg.download.return_value = "Запомни документ".encode()
-        ask.return_value = ("abc", {"text": "Запомни ответ"}, 10)
-        app.handle(message(10, 4, document={"file_id": "doc"}, caption="Запомни подпись"))
-        self.assertEqual(app.db.execute("SELECT count(*) FROM memory").fetchone()[0], 0)
-        app.handle(message(10, 5, text="Запомни Люблю кофе"))
-        app.handle(message(10, 6, text="Пожалуйста, запомни, что люблю кофе."))
-        app.handle(message(10, 7, text="Забудь кофе", forward_origin={"type": "user"}))
-        app.handle(message(10, 8, text="Забудь запись 20 1"))
-        ask.side_effect = codex_cli.CodexNotice("offline")
-        app.handle(message(10, 9, text="Привет"))
-        ask.side_effect = None
-        app.handle(message(10, 10, text="Повтор"))
-        inputs = ask.call_args.args[2]
-        self.assertEqual(json.loads(inputs[0]["text"].split("\n", 1)[1]), {"1": "Люблю кофе"})
-        self.assertEqual(inputs[1]["text"], "Повтор")
+        tg.download.return_value = b"save secret"
+        change = {"action": "add", "id": 0, "text": "secret"}
+        for mid, fields in enumerate([{"text": "save", "forward_origin": {}}, {"text": "save", "via_bot": {}},
+                                      {"document": {"file_id": "doc"}, "caption": "save"}], 1):
+            ask.return_value = ("abc", {"text": "", "memory": [change]}, 20)
+            app.handle(message(10, mid, **fields))
+        self.assertFalse(app.offers)
+        self.assertIsNone(app.db.execute("SELECT uid FROM memory").fetchone())
+        self.assertFalse(any(c.args[0] == "sendMessage" for c in tg.call.call_args_list))
 
-    def test_memory_phrases(self):
-        for text in ("Что помнишь?", "Что ты запомнил про меня?", "Чатик, покажи память", "Что знаешь обо мне?"):
-            self.assertEqual(bot.memory_request(text), ("показать", ""))
-        for text in ("Не забудь молоко", "«Запомни сыр»", "Что помнишь про Рим?", "Ты запомнишь?"):
-            self.assertIsNone(bot.memory_request(text))
-        notes = {"1": "Люблю чёрный чай", "2": "Люблю зелёный чай", "3": "Купил чайник"}
-        self.assertEqual(list(bot.matching_notes(notes, "про чай")), ["1", "2"])
-        self.assertEqual(list(bot.matching_notes(notes, "черный чай")), ["1"])
-        self.assertEqual(list(bot.matching_notes(notes, "запись №2")), ["2"])
-        self.assertFalse(bot.matching_notes(notes, ".*"))
+    def test_validate_memory_batch(self):
+        row = {"notes": '{"1":"Чай","2":"Кофе"}', "last_number": 2}
+        add = {"action": "add", "id": 0, "text": "Какао"}
+        remove = {"action": "forget", "id": 1, "text": ""}
+        clear = {"action": "clear", "id": 0, "text": ""}
+        offer = bot.memory_result(row, [remove, add])["offer"]
+        self.assertEqual(offer["notes"], {"2": "Кофе", "3": "Какао"})
+        self.assertEqual(bot.memory_result(row, [clear])["offer"]["notes"], {})
+        self.assertNotIn("offer", bot.memory_result(row, [dict(add, text="ЧАЙ")]))
+        self.assertNotIn("offer", bot.memory_result(row, [dict(add, text="x" * bot.MEMORY_LIMIT)]))
+        for bad in ([dict(add, uid=20)], [dict(remove, id=True)], [add, dict(remove, id=50)],
+                    [remove, remove], [add, clear], [dict(add, action="settings")], [None], add):
+            with self.assertRaises(ValueError):
+                bot.memory_result(row, bad)
 
     @patch("admin.cli_info")
     @patch("bot.run_codex")
@@ -182,11 +206,19 @@ class BotTests(unittest.TestCase):
         app.db.close()
         app = bot.Bot(root, {30, 20, 10}, tg, 10)
         self.addCleanup(app.db.close)
-        info.return_value = {"rateLimits": {"primary": {"usedPercent": 17, "windowDurationMins": 10080}}}
+        info.return_value = {"rateLimits": {
+            "primary": {"usedPercent": 17, "windowDurationMins": 300, "resetsAt": 1800000000},
+            "secondary": {"windowDurationMins": 10080, "resetsAt": 1800200000}}}
         app.handle(message(10, 7, text="/usage"))
         report = tg.send.call_args.args[1]
-        for part in ["Чатов 2 · сообщений 3 · токенов 30", "20\nЧатов 1", "30\nЧатов 0", "Chatik — 43", "17%"]:
+        for part in ["Чатов 2 · сообщений 3 · токенов 30", "20\nЧатов 1", "30\nЧатов 0",
+                     "Chatik — 43", "5 часов · сброс", "Неделя · сброс"]:
             self.assertIn(part, report)
+        self.assertNotRegex(report.lower(), r"%|процент")
+        app.callback({"from": {"id": 10}, "message": message(10, 8), "id": "q", "data": "usage"})
+        tg.send.assert_called_with(10, report)
+        info.return_value = {"rateLimits": {"primary": {"usedPercent": 17}}}
+        self.assertIn("Нет данных о времени сброса", admin.usage(app.db, app.ids, 10, root))
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(info.call_args.args[1], "account/rateLimits/read")
 
@@ -256,7 +288,7 @@ class BotTests(unittest.TestCase):
 
 
 class CodexTests(unittest.TestCase):
-    def exchange(self, auth="chatgpt", mode="readOnly", thread="saved", resume="saved", local=False):
+    def exchange(self, auth="chatgpt", mode="readOnly", thread="saved", resume="saved", local=False, upgrade=False):
         cwd = Path("/test")
         roots = [str(cwd)] if local else []
         environments = [{"environmentId": "local", "cwd": str(cwd)}] if local else []
@@ -269,19 +301,23 @@ class CodexTests(unittest.TestCase):
         }
         events = [{"id": 1, "result": {}}, {"id": 2, "result": {"account": {"type": auth}}},
                   {"id": 3, "result": state}, {"id": 4, "result": {"turn": {"id": "t"}}}]
+        if upgrade:
+            events.insert(3, {"id": 5, "result": {}})
         for who, amount in [(thread, 100), (thread, 130), ("other", 999)]:
             events.append({"method":"thread/tokenUsage/updated", "params":{"threadId":who, "turnId":"t",
                            "tokenUsage":{"total":{"totalTokens":amount}}}})
         for who, phase in [(thread, "final_answer"), ("other", "final_answer"), (thread, "commentary")]:
             events.append({"method": "item/completed", "params": {"threadId": who, "turnId": "t",
-                           "item": {"type": "agentMessage", "phase": phase, "text": json.dumps({"text":who + phase, "files":[], "reply_markup":{}})}}})
+                           "item": {"type": "agentMessage", "phase": phase, "text": json.dumps({
+                               "text": who + phase, "files": [], "memory": [], "reply_markup": {}, "offer": {}})}}})
         events.append({"method": "turn/completed", "params": {"threadId": thread,
                        "turn": {"id": "t", "status": "completed"}}})
         self.proc.stdout = io.StringIO("\n".join(map(json.dumps, events)))
-        return codex_cli._conversation(self.proc, cwd, resume, [], {"model":"gpt-6.3-astra", "effort":"low"})
+        return codex_cli._conversation(self.proc, cwd, resume, [], {"model": "gpt-6.3-astra", "effort": "low",
+                                                                    "upgrade_memory": upgrade})
 
     def test_protocol(self):
-        self.assertEqual(self.exchange(local=True), ("saved", {"text":"savedfinal_answer", "files":[]}, 130))
+        self.assertEqual(self.exchange(local=True), ("saved", {"text":"savedfinal_answer", "files":[], "memory":[]}, 130))
         packets = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
         self.assertEqual(packets[3]["method"], "thread/resume")
         self.assertEqual(packets[3]["params"]["threadId"], "saved")
@@ -293,7 +329,12 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(packets[4]["params"]["environments"], [])
         self.assertEqual(packets[4]["params"]["model"], "gpt-6.3-astra")
         self.assertEqual(packets[4]["params"]["effort"], "low")
-        self.assertIn("outputSchema", packets[4]["params"])
+        self.assertIn("memory", packets[4]["params"]["outputSchema"]["required"])
+        self.assertEqual([p["method"] for p in packets].count("turn/start"), 1)
+        self.exchange(upgrade=True)
+        packets = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
+        self.assertEqual([p["method"] for p in packets[3:]], ["thread/resume", "thread/inject_items", "turn/start"])
+        self.assertIn(codex_cli.MEMORY_INSTRUCTIONS, packets[4]["params"]["items"][0]["content"][0]["text"])
         self.exchange(resume=None)
         first = json.loads(self.proc.stdin.getvalue().splitlines()[3])
         self.assertEqual(first["method"], "thread/start")
