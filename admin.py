@@ -1,0 +1,117 @@
+"""Локальные настройки и счётчики Chatik. В диалоги Codex не передаются."""
+
+import logging
+import re
+from datetime import datetime
+
+from codex_cli import cli_info
+
+TITLES = {"model": "Модель", "effort": "Усилие", "style": "Длина ответа"}
+LENGTH = {"auto": "По ситуации", "short": "Кратко", "long": "Подробно"}
+EFFORT = {"minimal": "Минимальное", "low": "Низкое", "medium": "Среднее",
+          "high": "Высокое", "xhigh": "Очень высокое", "max": "Максимальное"}
+
+
+def setup(db):
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS usage (
+            uid INTEGER, folder TEXT, messages INTEGER NOT NULL, tokens INTEGER,
+            PRIMARY KEY (uid, folder))""")
+
+
+def record(db, uid, folder, tokens):
+    # Codex присылает накопленный итог диалога. Сложение итогов завысило бы расход.
+    db.execute("""INSERT INTO usage VALUES (?,?,1,?)
+        ON CONFLICT(uid,folder) DO UPDATE SET messages=messages+1,
+        tokens=coalesce(excluded.tokens,tokens)""", (uid, folder, tokens))
+
+
+def settings(db):
+    return {"model": "gpt-6.1-terra", "effort": "low", "style": "auto",
+            **dict(db.execute("SELECT key,value FROM settings"))}
+
+
+def models(cwd):
+    result = {}
+    for item in cli_info(cwd, "model/list")["data"]:
+        name = item["model"]
+        # У бота один исполнитель и тайм-аут 10 минут. Многоагентные и длительные режимы не предлагаем.
+        levels = [v["reasoningEffort"] for v in item["supportedReasoningEfforts"]
+                  if v["reasoningEffort"] not in ("persistent", "ultra")]
+        if not item.get("hidden") and levels and re.fullmatch(r"[a-z0-9._-]{1,50}", name):
+            result[name] = levels
+    if not result:
+        raise ValueError("No compatible models")
+    return result
+
+
+def button(label, data):
+    return {"text": label, "callback_data": data}
+
+
+def label(key, value):
+    if key == "model":
+        return value.replace("-", " ").title().replace("Gpt ", "GPT-", 1)
+    return (LENGTH if key == "style" else EFFORT).get(value, value)
+
+
+def menu(db, cwd, action="home"):
+    opts = settings(db)
+    if action == "close":
+        return {"text": "Настройки закрыты. Открыть снова — /settings."}
+    key, _, value = action.partition(":")
+    if key in TITLES:
+        available = {} if key == "style" else models(cwd)
+        choices = {"model": available, "effort": available.get(opts["model"], []), "style": LENGTH}[key]
+        if not value:
+            rows = [[button(("✓ " if item == opts[key] else "") + label(key, item), f"{key}:{item}")]
+                    for item in choices]
+            rows.append([button("‹ Назад", "home")])
+            return {"text": TITLES[key] + " · выбор применяется сразу для всех аккаунтов.",
+                    "reply_markup": {"inline_keyboard": rows}}
+        if value not in choices:
+            raise ValueError("Invalid choice")
+        opts[key] = value
+        if key == "model" and opts["effort"] not in available[value]:
+            opts["effort"] = available[value][0]
+        with db:
+            db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", opts.items())
+    rows = [[button(f"{title} · {label(k, opts[k])}  ›", k)] for k, title in TITLES.items()]
+    rows.append([button("Расход", "usage"), button("Закрыть", "close")])
+    return {"text": "Настройки Chatik\nДействуют для всех аккаунтов со следующего запроса. История сохраняется.",
+            "reply_markup": {"inline_keyboard": rows}}
+
+
+def number(n):
+    return f"{n:,}".replace(",", " ")
+
+
+def usage(db, ids, admin, cwd):
+    data = {r[0]: r[1:] for r in db.execute("""SELECT uid,count(*),sum(messages),
+            coalesce(sum(tokens),0),count(*)-count(tokens) FROM usage GROUP BY uid""")}
+    lines = ["Chatik · за всё время", "Сообщения без команд. Токены включают контекст и ответы."]
+    for uid in sorted(ids | data.keys(), key=lambda i: (i != admin, i)):
+        chats, messages, tokens, missing = data.get(uid, (0, 0, 0, 0))
+        tag = " · админ" if uid == admin else (" · вне списка" if uid not in ids else "")
+        lines += ["", f"{uid}{tag}", f"Чатов {chats} · сообщений {messages} · токенов {number(tokens)}"]
+        if missing:
+            lines.append(f"Чатов без данных о токенах — {missing}")
+    lines += ["", f"Всего токенов Chatik — {number(sum(row[2] for row in data.values()))}",
+              "", "Подписка · все устройства и приложения"]
+    try:
+        limits = cli_info(cwd, "account/rateLimits/read")["rateLimits"]
+        windows = []
+        for key in ("primary", "secondary"):
+            w = limits.get(key)
+            if w and w.get("usedPercent") is not None:
+                minutes = w.get("windowDurationMins")
+                title = {300: "5 часов", 10080: "Неделя"}.get(minutes, f"{minutes} мин" if minutes else "Лимит")
+                reset = datetime.fromtimestamp(w["resetsAt"]).astimezone().strftime("%d.%m %H:%M UTC%z") if w.get("resetsAt") else ""
+                windows.append(f"{title} · использовано {w['usedPercent']}%" + (f" · сброс {reset}" if reset else ""))
+        lines.extend(windows or ["Нет данных о лимитах."])
+    except Exception as exc:
+        logging.warning("Лимиты недоступны. %s", type(exc).__name__)
+        lines.append("Сейчас лимиты недоступны.")
+    lines.append("Процент только для Chatik Codex не сообщает.")
+    return "\n".join(lines)
