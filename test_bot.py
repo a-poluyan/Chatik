@@ -193,6 +193,71 @@ class BotTests(unittest.TestCase):
         click(20, 20, "style:long")
         self.assertEqual(admin.settings(app.db)["style"], "short")
 
+    @patch("bot.run_codex")
+    def test_admin_rules(self, ask):
+        tg, root = Mock(), self.workspace()
+        app = bot.Bot(root, {10, 20, 30}, tg, 10)
+        ask.side_effect = lambda cwd, tid, *_: (tid or cwd.name, {"text": "ok"}, 2)
+
+        def click(action, uid=10, chat=None):
+            app.callback({"from": {"id": uid}, "message": message(chat or uid, 9), "id": "q", "data": action})
+
+        def first_button():
+            return tg.call.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+
+        for action in ("rules", "rules_edit", "rules_reset"):
+            click(action, 20)
+            click(action, 10, 20)
+        self.assertFalse(tg.mock_calls or app.editing_rules)
+        app.handle(message(10, 1, text="Привет"))
+        app.handle(message(20, 1, text="Привет"))
+        old_thread = ask.call_args.args[0].name
+        app.handle(message(10, 2, text="/settings"))
+        self.assertIn("Общие правила", str(tg.call.call_args.kwargs))
+        click("rules")
+        self.assertEqual(first_button(), "rules_edit")
+        click("rules_edit")
+        app.handle(message(10, 3, text="пересланное", forward_origin={}))
+        app.handle(message(10, 4, text="x" * (admin.RULES_LIMIT + 1)))
+        self.assertIsNone(app.rules_draft)
+        rules = "Используй метрические единицы.\nНачинай с ответа."
+        app.handle(message(10, 5, text=rules))
+        ticket = first_button()
+        self.assertIn(rules, tg.call.call_args.kwargs["text"])
+        self.assertNotIn(rules, ticket)
+        click(ticket, 20)
+        click(ticket, 10, 20)
+        self.assertNotIn("rules", admin.settings(app.db))
+        click(ticket)
+        self.assertEqual(admin.settings(app.db)["rules"], rules)
+        self.assertEqual(ask.call_count, 2)
+        app.db.close()
+        app = bot.Bot(root, {10, 20, 30}, tg, 10)
+        self.addCleanup(app.db.close)
+        click("rules")
+        self.assertIn(rules, tg.call.call_args.kwargs["text"])
+        for uid, mid in ((10, 6), (20, 2), (30, 1)):
+            app.handle(message(uid, mid, text="Вопрос"))
+            self.assertEqual(ask.call_args.args[3]["rules"], rules)
+            if uid == 20:
+                self.assertEqual(ask.call_args.args[1], old_thread)
+        app.handle(message(20, 3, text="Ещё"))
+        self.assertNotIn("rules", ask.call_args.args[3])
+        click("rules_reset")
+        stale = first_button()
+        click("rules")
+        click(stale)
+        self.assertEqual(admin.settings(app.db)["rules"], rules)
+        click("rules_reset")
+        click(first_button())
+        self.assertEqual(admin.settings(app.db)["rules"], "")
+        click(ticket)
+        self.assertEqual(admin.settings(app.db)["rules"], "")
+        ask.side_effect = [codex_cli.CodexNotice("offline"), (old_thread, {"text": "ok"}, 3)]
+        for mid in (4, 5):
+            app.handle(message(20, mid, text="Вопрос"))
+            self.assertEqual(ask.call_args.args[3]["rules"], "")
+
     @patch("admin.cli_info")
     @patch("bot.run_codex")
     def test_usage_deduplication_across_threads(self, ask, info):
@@ -288,7 +353,8 @@ class BotTests(unittest.TestCase):
 
 
 class CodexTests(unittest.TestCase):
-    def exchange(self, auth="chatgpt", mode="readOnly", thread="saved", resume="saved", local=False, upgrade=False):
+    def exchange(self, auth="chatgpt", mode="readOnly", thread="saved", resume="saved", local=False,
+                 upgrade=False, **options):
         cwd = Path("/test")
         roots = [str(cwd)] if local else []
         environments = [{"environmentId": "local", "cwd": str(cwd)}] if local else []
@@ -301,7 +367,7 @@ class CodexTests(unittest.TestCase):
         }
         events = [{"id": 1, "result": {}}, {"id": 2, "result": {"account": {"type": auth}}},
                   {"id": 3, "result": state}, {"id": 4, "result": {"turn": {"id": "t"}}}]
-        if upgrade:
+        if resume and (upgrade or "rules" in options):
             events.insert(3, {"id": 5, "result": {}})
         for who, amount in [(thread, 100), (thread, 130), ("other", 999)]:
             events.append({"method":"thread/tokenUsage/updated", "params":{"threadId":who, "turnId":"t",
@@ -314,7 +380,25 @@ class CodexTests(unittest.TestCase):
                        "turn": {"id": "t", "status": "completed"}}})
         self.proc.stdout = io.StringIO("\n".join(map(json.dumps, events)))
         return codex_cli._conversation(self.proc, cwd, resume, [], {"model": "gpt-6.3-astra", "effort": "low",
-                                                                    "upgrade_memory": upgrade})
+                                                                    "upgrade_memory": upgrade, **options})
+
+    def test_rule_updates(self):
+        rules = "Пиши простым языком."
+        self.exchange(resume=None, rules=rules)
+        messages = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
+        self.assertIn(rules, messages[3]["params"]["developerInstructions"])
+        self.assertEqual(messages[4]["method"], "turn/start")
+        for text in (rules, ""):
+            self.exchange(upgrade=True, rules=text)
+            messages = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
+            self.assertEqual([m["method"] for m in messages[3:]], ["thread/resume", "thread/inject_items", "turn/start"])
+            item = messages[4]["params"]["items"][0]
+            self.assertEqual(item["role"], "developer")
+            self.assertIn(text or "отменены", item["content"][0]["text"])
+            self.assertIn(codex_cli.MEMORY_INSTRUCTIONS, item["content"][0]["text"])
+        with self.assertRaises(codex_cli.CodexNotice):
+            self.exchange(thread="other", rules=rules)
+        self.assertNotIn("thread/inject_items", self.proc.stdin.getvalue())
 
     def test_protocol(self):
         self.assertEqual(self.exchange(local=True), ("saved", {"text":"savedfinal_answer", "files":[], "memory":[]}, 130))

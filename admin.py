@@ -1,4 +1,4 @@
-"""Локальные настройки и счётчики Chatik. В диалоги Codex не передаются."""
+"""Настройки и счётчики Chatik. Статистика в диалоги Codex не передаётся."""
 
 import logging
 import re
@@ -7,6 +7,7 @@ from datetime import datetime
 from codex_cli import cli_info
 
 TITLES = {"model": "Модель", "effort": "Усилие", "style": "Длина ответа"}
+RULES_LIMIT = 1800
 LENGTH = {"auto": "По ситуации", "short": "Кратко", "long": "Подробно"}
 EFFORT = {"minimal": "Минимальное", "low": "Низкое", "medium": "Среднее",
           "high": "Высокое", "xhigh": "Очень высокое", "max": "Максимальное"}
@@ -50,6 +51,30 @@ def button(label, data):
     return {"text": label, "callback_data": data}
 
 
+def save_rules(db, text):
+    if settings(db).get("rules", "") == text:
+        return
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('rules',?)", (text,))
+        db.execute("UPDATE dialogs SET rules_dirty=1 WHERE thread IS NOT NULL")
+
+
+def rules_panel(text, rows):
+    return {"text": text, "reply_markup": {"inline_keyboard": rows},
+            "link_preview_options": {"is_disabled": True}}
+
+
+def rules_preview(text, ticket):
+    if text:
+        question = "Сохранить эти правила для всех аккаунтов?\n\n" + text
+        label = "Сохранить"
+    else:
+        question = ("Сбросить общие правила для всех аккаунтов?\n\n"
+                    "Останутся встроенные инструкции Chatik. Диалоги и личная память сохранятся.")
+        label = "Сбросить"
+    return rules_panel(question, [[button(label, "rules_save:" + ticket), button("Отмена", "rules")]])
+
+
 def label(key, value):
     if key == "model":
         return value.replace("-", " ").title().replace("Gpt ", "GPT-", 1)
@@ -60,6 +85,19 @@ def menu(db, cwd, action="home"):
     opts = settings(db)
     if action == "close":
         return {"text": "Настройки закрыты. Открыть снова — /settings."}
+    if action == "rules":
+        rules = opts.get("rules")
+        rows = [button("Изменить", "rules_edit")]
+        if rules:
+            rows.append(button("Сбросить", "rules_reset"))
+        body = rules or "Дополнительных правил нет. Действуют встроенные инструкции Chatik."
+        return rules_panel("Общие правила · все аккаунты\n\n" + body, [rows, [button("‹ Назад", "home")]])
+    if action == "rules_edit":
+        current = "\n\nСейчас действуют\n" + opts["rules"] if opts.get("rules") else ""
+        return rules_panel(f"Пришлите полный новый текст одним сообщением до {RULES_LIMIT} символов. "
+                           "Сначала я покажу его для проверки.\n\n"
+                           "Правила получат все диалоги. Не включайте секреты и личные данные." + current,
+                           [[button("Отмена", "rules")]])
     key, _, value = action.partition(":")
     if key in TITLES:
         available = {} if key == "style" else models(cwd)
@@ -78,6 +116,7 @@ def menu(db, cwd, action="home"):
         with db:
             db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", opts.items())
     rows = [[button(f"{title} · {label(k, opts[k])}  ›", k)] for k, title in TITLES.items()]
+    rows.append([button("Общие правила  ›", "rules")])
     rows.append([button("Расход", "usage"), button("Закрыть", "close")])
     return {"text": "Настройки Chatik\nДействуют для всех аккаунтов со следующего запроса. История сохраняется.",
             "reply_markup": {"inline_keyboard": rows}}

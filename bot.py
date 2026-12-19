@@ -149,6 +149,8 @@ class Bot:
     def __init__(self, root, ids, tg, admin_id=None):
         self.root, self.ids, self.tg = root.resolve(), ids, tg
         self.admin_id = admin_id
+        self.editing_rules = False
+        self.rules_draft = None
         # Один активный запрос подтверждения на аккаунт. После перезапуска кнопки устаревают.
         self.offers = {}
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -158,8 +160,10 @@ class Bot:
             uid INTEGER PRIMARY KEY, folder TEXT NOT NULL UNIQUE, thread TEXT UNIQUE,
             last_message INTEGER NOT NULL, pending TEXT
         )""")
-        if "memory_ready" not in {r["name"] for r in self.db.execute("PRAGMA table_info(dialogs)")}:
-            self.db.execute("ALTER TABLE dialogs ADD COLUMN memory_ready INTEGER NOT NULL DEFAULT 0")
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(dialogs)")}
+        for field in ("memory_ready", "rules_dirty"):
+            if field not in columns:
+                self.db.execute(f"ALTER TABLE dialogs ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
         self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
             uid INTEGER PRIMARY KEY, notes TEXT NOT NULL, last_number INTEGER NOT NULL,
             applied_thread TEXT
@@ -177,7 +181,7 @@ class Bot:
                             (uid, json.dumps(offer["notes"], ensure_ascii=False), offer["last_number"]))
         return "Личная память обновлена. История текущей беседы сохранена."
 
-    def ask(self, uid, message, cwd, thread_id, memory_ready):
+    def ask(self, uid, message, cwd, thread_id, memory_ready, rules_dirty):
         memory = self.db.execute("SELECT * FROM memory WHERE uid=?", (uid,)).fetchone()
         # При продолжении беседы Codex уже видит отправленную версию памяти.
         refresh = memory and (not thread_id or memory["applied_thread"] != thread_id)
@@ -187,6 +191,8 @@ class Bot:
                 if refresh and (thread_id or memory["notes"] != "{}"):
                     inputs.insert(0, {"type": "text", "text": "Личная память (JSON)\n" + memory["notes"] + "\n\n"})
                 options = admin.settings(self.db)
+                if thread_id and not rules_dirty:
+                    options.pop("rules", None)
                 if not memory_ready:
                     options["upgrade_memory"] = True
                 thread_id, reply, tokens = run_codex(cwd, thread_id, inputs, options)
@@ -198,6 +204,8 @@ class Bot:
             logging.error("Ошибка обработки. %s", type(exc).__name__)
             error = "Не удалось обработать запрос. Проверьте вложение и запуск Codex. Диалог не сброшен."
         else:
+            if rules_dirty:
+                self.db.execute("UPDATE dialogs SET rules_dirty=0 WHERE uid=?", (uid,))
             changes = reply.pop("memory", [])
             if changes:
                 if not direct_text(message):
@@ -246,6 +254,11 @@ class Bot:
         with self.db:
             self.db.execute("UPDATE dialogs SET pending=NULL WHERE uid=?", (uid,))
 
+    def preview_rules(self, text):
+        ticket = uuid4().hex
+        self.rules_draft = (ticket, text)
+        return admin.rules_preview(text, ticket)
+
     def callback(self, query):
         sender, message = query.get("from", {}), query.get("message", {})
         uid, chat = sender.get("id"), message.get("chat", {})
@@ -257,22 +270,36 @@ class Bot:
         decision = verb in ("apply", "cancel")
         if not decision and uid != self.admin_id:
             return
-        if decision and (uid not in self.offers or self.offers[uid][0] != ticket):
+        draft = self.rules_draft if verb == "rules_save" else None
+        if (decision and (uid not in self.offers or self.offers[uid][0] != ticket)
+                or verb == "rules_save" and (not draft or draft[0] != ticket)):
             with suppress(Exception):
                 self.tg.call("answerCallbackQuery", callback_query_id=query["id"], text="Предложение уже неактуально.")
             return
+        if uid == self.admin_id:
+            self.editing_rules = False
+            self.rules_draft = None
         with suppress(Exception):
             self.tg.call("answerCallbackQuery", callback_query_id=query["id"])
         try:
             if decision:
                 _, offer = self.offers.pop(uid)
                 reply = {"text": self.confirm(uid, offer) if verb == "apply" else "Отменено. Ничего не изменилось."}
+            elif action == "rules_reset":
+                reply = self.preview_rules("")
+            elif draft:
+                admin.save_rules(self.db, draft[1])
+                reply = admin.menu(self.db, self.root, "rules")
+                notice = "Правила сохранены." if draft[1] else "Общие правила сброшены."
+                reply["text"] = notice + " Изменения действуют со следующего запроса.\n\n" + reply["text"]
             elif action == "usage":
                 self.tg.send(uid, admin.usage(self.db, self.ids, uid, self.root))
                 return
             else:
                 reply = admin.menu(self.db, self.root, action)
             self.tg.call("editMessageText", chat_id=uid, message_id=message["message_id"], **reply)
+            if action == "rules_edit":
+                self.editing_rules = True
         except TelegramError as exc:
             logging.warning("Не удалось обновить меню. Код %s", exc.status)
         except Exception as exc:
@@ -297,6 +324,10 @@ class Bot:
         text = message.get("text") or ""
         command = text.split(maxsplit=1)[0].split("@")[0].lower() if text.startswith("/") else ""
         self.offers.pop(uid, None)
+        if uid == self.admin_id:
+            self.rules_draft = None
+            if command in ("/settings", "/usage", "/help", "/start", "/new"):
+                self.editing_rules = False
         new_dialog = command == "/new" and direct_text(message)
         if command in ("/settings", "/usage") and uid != self.admin_id:
             return
@@ -310,7 +341,14 @@ class Bot:
             raise ValueError("Invalid workspace")
         cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.db:
-            if new_dialog:
+            if uid == self.admin_id and self.editing_rules:
+                if direct_text(message) and 0 < len(text.strip()) <= admin.RULES_LIMIT:
+                    reply = self.preview_rules(text.strip())
+                    self.editing_rules = False
+                else:
+                    reply = admin.menu(self.db, self.root, "rules_edit")
+                    reply["text"] = "Нужен непустой текст без пересылок и вложений.\n\n" + reply["text"]
+            elif new_dialog:
                 reply = {"text": "Новый диалог. Личная память сохранена. Чтобы проверить её, спросите «Что помнишь?»."}
             elif command == "/new":
                 reply = {"text": "Для управления памятью напишите мне сами, без пересылки."}
@@ -322,7 +360,8 @@ class Bot:
                 extra = "\n\n/settings — настройки Chatik\n/usage — расход по аккаунтам" if uid == self.admin_id else ""
                 reply = {"text": HELP + extra}
             else:
-                thread_id, reply, tokens, memory_ready = self.ask(uid, message, cwd, thread_id, memory_ready)
+                thread_id, reply, tokens, memory_ready = self.ask(
+                    uid, message, cwd, thread_id, memory_ready, row and row["rules_dirty"])
                 admin.record(self.db, uid, folder, tokens)
             # Доставку можно повторить без нового обращения к Codex.
             pending = json.dumps(reply, ensure_ascii=False)
