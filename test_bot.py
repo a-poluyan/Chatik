@@ -43,6 +43,94 @@ class BotTests(unittest.TestCase):
         tmp.mkdir(exist_ok=True)
         return Path(tempfile.mkdtemp(prefix="telegram-python-", dir=tmp))
 
+    @patch("bot.run_codex")
+    def test_personal_memory(self, ask):
+        tg, root = Mock(), self.workspace()
+        app = bot.Bot(root, {10, 20}, tg, admin_id=10)
+        ask.side_effect = lambda cwd, tid, inputs, opts: (tid or cwd.name, {"text": "ok"}, 10)
+
+        def send(uid, mid, text):
+            app.handle(message(uid, mid, text=text))
+            return tg.send.call_args.args[1]
+
+        def sent_notes():
+            return json.loads(ask.call_args.args[2][0]["text"].split("\n", 1)[1])
+
+        send(10, 1, "Запомни, что я люблю острое")
+        send(20, 1, "Запомни: Без перца")
+        overview = send(10, 2, "Что ты помнишь обо мне?")
+        self.assertIn("1. я люблю острое", overview)
+        self.assertNotIn("перца", overview)
+        self.assertIn("1. Без перца", send(20, 2, "Что помнишь?"))
+        self.assertFalse(ask.called)
+        self.assertEqual(app.db.execute("SELECT count(*) FROM usage").fetchone()[0], 0)
+        send(10, 4, "Что приготовить?")
+        self.assertEqual(sent_notes(), {"1": "я люблю острое"})
+        thread = ask.call_args.args[0].name
+        send(20, 3, "А мне?")
+        self.assertEqual(sent_notes(), {"1": "Без перца"})
+        app.db.close()
+        app = bot.Bot(root, {20, 10}, tg, admin_id=10)
+        self.addCleanup(app.db.close)
+        send(10, 5, "Ещё")
+        self.assertEqual(ask.call_args.args[1:3], (thread, [{"type": "text", "text": "Ещё"}]))
+        send(10, 6, "Начни новый диалог")
+        send(10, 7, "Мои предпочтения?")
+        self.assertIsNone(ask.call_args.args[1])
+        self.assertEqual(sent_notes(), {"1": "я люблю острое"})
+        send(10, 8, "Запомни: Люблю рис")
+        self.assertIn("несколько записей", send(10, 9, "Забудь про люблю"))
+        send(10, 10, "Забудь про острое")
+        send(10, 11, "Что осталось?")
+        self.assertEqual(sent_notes(), {"2": "Люблю рис"})
+        self.assertIn("1. Без перца", send(20, 4, "Что ты обо мне помнишь?"))
+        send(10, 12, "Забудь запись 2")
+        send(10, 13, "Теперь?")
+        self.assertEqual(sent_notes(), {})
+        send(10, 14, "/new")
+        send(10, 15, "Привет")
+        self.assertEqual(ask.call_args.args[2], [{"type": "text", "text": "Привет"}])
+
+    @patch("bot.run_codex")
+    def test_memory_requires_direct_request(self, ask):
+        tg = Mock()
+        app = bot.Bot(self.workspace(), {10, 20}, tg, 10)
+        self.addCleanup(app.db.close)
+        for msg in (message(30, 1), message(10, 1, chat={"id": 20, "type": "private"}),
+                    message(10, 1, chat={"id": 10, "type": "group"})):
+            app.handle(dict(msg, text="Запомни чужое"))
+        self.assertFalse(tg.mock_calls)
+        app.handle(message(10, 1, text="Запомни чужое", forward_origin={"type": "user"}))
+        app.handle(message(10, 2, text="Запомни, что чужое", via_bot={"id": 5}))
+        app.handle(message(10, 3, text="Запомни " + "x" * (bot.MEMORY_LIMIT + 1)))
+        self.assertFalse(ask.called)
+        tg.download.return_value = "Запомни документ".encode()
+        ask.return_value = ("abc", {"text": "Запомни ответ"}, 10)
+        app.handle(message(10, 4, document={"file_id": "doc"}, caption="Запомни подпись"))
+        self.assertEqual(app.db.execute("SELECT count(*) FROM memory").fetchone()[0], 0)
+        app.handle(message(10, 5, text="Запомни Люблю кофе"))
+        app.handle(message(10, 6, text="Пожалуйста, запомни, что люблю кофе."))
+        app.handle(message(10, 7, text="Забудь кофе", forward_origin={"type": "user"}))
+        app.handle(message(10, 8, text="Забудь запись 20 1"))
+        ask.side_effect = codex_cli.CodexNotice("offline")
+        app.handle(message(10, 9, text="Привет"))
+        ask.side_effect = None
+        app.handle(message(10, 10, text="Повтор"))
+        inputs = ask.call_args.args[2]
+        self.assertEqual(json.loads(inputs[0]["text"].split("\n", 1)[1]), {"1": "Люблю кофе"})
+        self.assertEqual(inputs[1]["text"], "Повтор")
+
+    def test_memory_phrases(self):
+        for text in ("Что помнишь?", "Что ты запомнил про меня?", "Чатик, покажи память", "Что знаешь обо мне?"):
+            self.assertEqual(bot.memory_request(text), ("показать", ""))
+        for text in ("Не забудь молоко", "«Запомни сыр»", "Что помнишь про Рим?", "Ты запомнишь?"):
+            self.assertIsNone(bot.memory_request(text))
+        notes = {"1": "Люблю чёрный чай", "2": "Люблю зелёный чай", "3": "Купил чайник"}
+        self.assertEqual(list(bot.matching_notes(notes, "про чай")), ["1", "2"])
+        self.assertEqual(list(bot.matching_notes(notes, "черный чай")), ["1"])
+        self.assertEqual(list(bot.matching_notes(notes, "запись №2")), ["2"])
+        self.assertFalse(bot.matching_notes(notes, ".*"))
+
     @patch("admin.cli_info")
     @patch("bot.run_codex")
     def test_admin_only_and_untrusted_data(self, ask, info):
@@ -223,6 +311,8 @@ class CodexTests(unittest.TestCase):
             env = launch.call_args.kwargs["env"]
             self.assertFalse({"TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY"} & env.keys())
             command = launch.call_args.args[0]
+            self.assertIn("memories.use_memories=false", command)
+            self.assertIn("memories.generate_memories=false", command)
             self.assertIn('web_search="live"', command)
             self.assertIn('tools.web_search.context_size="low"', command)
             self.assertIn('permissions.telegram={filesystem={":minimal"="read"},network={enabled=false}}', command)

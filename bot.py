@@ -18,10 +18,15 @@ from codex_cli import CodexNotice, run_codex
 from telegram_api import DOWNLOAD_MB, UPLOAD_LIMIT, FileTooLarge, Telegram, TelegramError
 
 HELP = ("Пришлите вопрос, фото или документ с заданием в подписи. Чтобы получить файл, "
-        "укажите нужный формат. /new начнёт новый диалог только для этого аккаунта.\n\n"
+        "укажите нужный формат. Для новой беседы напишите «Начни новый диалог» или /new. "
+        "Личная память сохранится.\n\n"
+        "Управляйте памятью обычными фразами\n"
+        "«Запомни, что я люблю острое»\n«Что ты помнишь обо мне?»\n«Забудь про острое»\n"
+        "У каждого аккаунта свои записи. Не сохраняйте секреты.\n\n"
         "Для свежих данных и проверки источников я могу искать в интернете. "
         "Не включайте в поисковые запросы секреты и личные данные.")
 MAX_FILES = 5
+MEMORY_LIMIT = 1500
 
 
 def allowed_ids(value):
@@ -29,6 +34,41 @@ def allowed_ids(value):
     if not all(re.fullmatch(r"[1-9][0-9]{0,15}", s) and int(s) < 2**53 for s in ids):
         raise ValueError("В TELEGRAM_USER_IDS нужны числовые ID через запятую.")
     return set(map(int, ids))
+
+
+def memory_request(text):
+    # Только отдельное текстовое сообщение. Вложения и ответы модели сюда не попадают.
+    line = " ".join(text.split()).rstrip(" .!?…")
+    line = re.sub(r"^(?:чатик|пожалуйста)[, ]+", "", line, flags=re.I)
+    if re.fullmatch(r"начни новый (?:чат|диалог|разговор)", line, re.I):
+        return "новый", ""
+    if re.fullmatch(r"что (?:ты )?(?:(?:обо мне|про меня) )?(?:помнишь|запомнил)(?: обо мне| про меня)?"
+                    r"|что (?:ты )?(?:знаешь (?:обо мне|про меня)|(?:обо мне|про меня) знаешь)"
+                    r"|что (?:у тебя )?в памяти|покажи (?:мою |свою )?память", line, re.I):
+        return "показать", ""
+    match = re.fullmatch(r"(запомни|забудь)\b[ ,:—–-]*(?:пожалуйста[ ,:]+)?(?:что )?(.*)", line, re.I)
+    if match:
+        return match[1].lower(), match[2]
+
+
+def normalized(text):
+    return text.casefold().replace("ё", "е")
+
+
+def note_list(title, notes):
+    lines = "\n".join(f"{key}. {note}" for key, note in notes.items())
+    return f"{title}\n{lines}\n\nЧтобы убрать запись, назовите фразу или номер. Например, «Забудь запись {next(iter(notes))}»."
+
+
+def matching_notes(notes, key):
+    index = re.fullmatch(r"(?:запись )?(?:номер |№ *)?(\d+)", key)
+    if index:
+        return {index[1]: notes[index[1]]} if index[1] in notes else {}
+    phrase = re.sub(r"^(?:про|о|об) ", "", key)
+    if not phrase:
+        return {}
+    pattern = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+    return {k: v for k, v in notes.items() if pattern.search(normalized(v))}
 
 
 @contextmanager
@@ -86,7 +126,75 @@ class Bot:
             uid INTEGER PRIMARY KEY, folder TEXT NOT NULL UNIQUE, thread TEXT UNIQUE,
             last_message INTEGER NOT NULL, pending TEXT
         )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
+            uid INTEGER PRIMARY KEY, notes TEXT NOT NULL, last_number INTEGER NOT NULL,
+            applied_thread TEXT
+        )""")
         admin.setup(self.db)
+
+    def memory_reply(self, uid, action, arg):
+        row = self.db.execute("SELECT notes,last_number FROM memory WHERE uid=?", (uid,)).fetchone()
+        notes = json.loads(row["notes"]) if row else {}
+        number = row["last_number"] if row else 0
+        if action == "запомни":
+            if normalized(arg) in ("", "это", "пожалуйста"):
+                return "Напишите сам факт в том же сообщении. Например, «Запомни, что я люблю острое»."
+            if normalized(arg) in map(normalized, notes.values()):
+                return "Я уже это помню."
+            if sum(map(len, notes.values())) + len(arg) > MEMORY_LIMIT:
+                return (f"Не сохранил. В памяти помещается {MEMORY_LIMIT} символов. Сократите текст "
+                        "или спросите «Что помнишь?», чтобы выбрать ненужную запись.")
+            number += 1
+            notes[str(number)] = arg
+            reply = f"Запомнил для этого аккаунта под №{number}."
+        elif not notes:
+            return "Личная память пока пуста. Чтобы сохранить факт, напишите «Запомни, что я люблю острое»."
+        elif action == "показать":
+            return note_list("Память этого аккаунта", notes)
+        else:
+            key = normalized(arg)
+            if key in ("все", "все записи", "всю память"):
+                return "Чтобы очистить память этого аккаунта, напишите «Забудь все мои записи»."
+            if key == "все мои записи":
+                notes.clear()
+                reply = "Очистил личную память этого аккаунта."
+            else:
+                matches = matching_notes(notes, key)
+                if len(matches) != 1:
+                    reason = "Подходят несколько записей. Какую забыть?" if matches else "Не нашёл такую запись."
+                    return note_list(reason, matches or notes)
+                key = next(iter(matches))
+                del notes[key]
+                reply = f"Убрал запись №{key} из личной памяти."
+            reply += " Прежние сообщения остаются в истории. Чтобы начать с чистого листа, напишите «Начни новый диалог»."
+        self.db.execute("""INSERT INTO memory (uid,notes,last_number) VALUES (?,?,?)
+            ON CONFLICT(uid) DO UPDATE SET notes=excluded.notes,
+            last_number=excluded.last_number,applied_thread=NULL""",
+                        (uid, json.dumps(notes, ensure_ascii=False), number))
+        return reply
+
+    def ask(self, uid, message, cwd, thread_id):
+        memory = self.db.execute("SELECT notes,applied_thread FROM memory WHERE uid=?", (uid,)).fetchone()
+        # При продолжении беседы Codex уже видит отправленную версию памяти.
+        refresh = memory and (not thread_id or memory["applied_thread"] != thread_id)
+        try:
+            with typing(self.tg, uid):
+                inputs = prepare_input(message, self.tg)
+                if refresh and (thread_id or memory["notes"] != "{}"):
+                    inputs.insert(0, {"type": "text", "text": "Личная память (JSON)\n" + memory["notes"] + "\n\n"})
+                thread_id, reply, tokens = run_codex(cwd, thread_id, inputs, admin.settings(self.db))
+        except CodexNotice as exc:
+            error = str(exc)
+        except FileTooLarge:
+            error = f"Пришлите файл размером до {DOWNLOAD_MB} МБ."
+        except Exception as exc:
+            logging.error("Ошибка обработки. %s", type(exc).__name__)
+            error = "Не удалось обработать запрос. Проверьте вложение и запуск Codex. Диалог не сброшен."
+        else:
+            if refresh:
+                self.db.execute("UPDATE memory SET applied_thread=? WHERE uid=?", (thread_id, uid))
+            return thread_id, reply, tokens
+        return thread_id, {"text": error}, None
 
     def deliver(self, uid, reply):
         try:
@@ -149,11 +257,14 @@ class Bot:
         if row and mid <= row["last_message"]:
             return
 
-        text = message.get("text")
-        command = text.split(maxsplit=1)[0].split("@")[0].lower() if text and text.startswith("/") else ""
+        text = message.get("text") or ""
+        command = text.split(maxsplit=1)[0].split("@")[0].lower() if text.startswith("/") else ""
+        request = ("новый", "") if command == "/new" else memory_request(text)
+        forwarded = request and any(key in message for key in ("forward_origin", "forward_date", "via_bot"))
+        new_dialog = request and request[0] == "новый" and not forwarded
         if command in ("/settings", "/usage") and uid != self.admin_id:
             return
-        if not row or command == "/new":
+        if not row or new_dialog:
             folder, thread_id = str(uuid4()), None
         else:
             folder, thread_id = row["folder"], row["thread"]
@@ -161,34 +272,25 @@ class Bot:
         if cwd.parent != account or cwd.resolve() != cwd:
             raise ValueError("Invalid workspace")
         cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-        counted, tokens = False, None
-        if command == "/settings":
-            reply = admin.menu(self.db, self.root)
-        elif command == "/usage":
-            reply = {"text": admin.usage(self.db, self.ids, uid, self.root)}
-        elif command == "/new":
-            reply = {"text": "Начат новый диалог. Предыдущая история и файлы сохранены на сервере."}
-        elif command in ("/start", "/help") or not (text or message.get("photo") or message.get("document")):
-            extra = "\n\n/settings — настройки Chatik\n/usage — расход по аккаунтам" if uid == self.admin_id else ""
-            reply = {"text": HELP + extra}
-        else:
-            counted = True
-            try:
-                with typing(self.tg, uid):
-                    thread_id, reply, tokens = run_codex(cwd, thread_id, prepare_input(message, self.tg),
-                                                         admin.settings(self.db))
-            except CodexNotice as exc:
-                reply = {"text": str(exc)}
-            except FileTooLarge:
-                reply = {"text": f"Пришлите файл размером до {DOWNLOAD_MB} МБ."}
-            except Exception as exc:
-                logging.error("Ошибка обработки. %s", type(exc).__name__)
-                reply = {"text": "Не удалось обработать запрос. Проверьте вложение и запуск Codex. Диалог не сброшен."}
-        # Сохранить результат до отправки, чтобы повтор Telegram не вызвал модель ещё раз.
-        pending = json.dumps(reply, ensure_ascii=False)
         with self.db:
-            if counted:
+            if forwarded:
+                reply = {"text": "Для управления памятью напишите мне сами, без пересылки."}
+            elif new_dialog:
+                reply = {"text": "Новый диалог. Личная память сохранена. Чтобы проверить её, спросите «Что помнишь?»."}
+            elif request:
+                reply = {"text": self.memory_reply(uid, *request)}
+            elif command == "/settings":
+                reply = admin.menu(self.db, self.root)
+            elif command == "/usage":
+                reply = {"text": admin.usage(self.db, self.ids, uid, self.root)}
+            elif command in ("/start", "/help") or not (text or message.get("photo") or message.get("document")):
+                extra = "\n\n/settings — настройки Chatik\n/usage — расход по аккаунтам" if uid == self.admin_id else ""
+                reply = {"text": HELP + extra}
+            else:
+                thread_id, reply, tokens = self.ask(uid, message, cwd, thread_id)
                 admin.record(self.db, uid, folder, tokens)
+            # Запись памяти и ответа сохраняется до отправки, в одной транзакции.
+            pending = json.dumps(reply, ensure_ascii=False)
             self.db.execute("""INSERT INTO dialogs (uid,folder,thread,last_message,pending)
                 VALUES (?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET folder=excluded.folder,
                 thread=excluded.thread,last_message=excluded.last_message,pending=excluded.pending""",
