@@ -7,10 +7,13 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Event, Thread
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import admin
@@ -125,16 +128,48 @@ def typing(tg, uid):
         stop.set()
 
 
+def pdf_job(mode, data=b"", **params):
+    # Сбой нативного обработчика или долгий OCR не должен остановить очередь бота.
+    command = [sys.executable, "-B", str(Path(__file__).with_name("pdf_worker.py"))]
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG",
+                                     "TESSDATA_PREFIX", "PYTHONPATH") if k in os.environ}
+    request = json.dumps({"mode": mode, **params}).encode() + b"\n" + data
+    try:
+        run = subprocess.run(command, input=request, capture_output=True, env=env, timeout=90)
+    except subprocess.TimeoutExpired:
+        raise CodexNotice("Обработка PDF заняла больше 90 секунд. Пришлите меньше страниц.")
+    if run.returncode == 3:
+        raise CodexNotice(run.stdout.decode())
+    prefix = {"read": b"[", "create": b"%PDF-", "edit": b"%PDF-", "photo": b"\xff\xd8"}[mode]
+    if run.returncode or not run.stdout.startswith(prefix):
+        logging.warning("PDF %s, код %s", mode, run.returncode)
+        raise CodexNotice("Не удалось обработать PDF. Проверьте файл или попробуйте более простой документ.")
+    return run.stdout
+
+
+def is_pdf(file):
+    return file.get("mime_type") == "application/pdf" or (file.get("file_name") or "").lower().endswith(".pdf")
+
+
 def prepare_input(message, tg):
     text = message.get("text") or message.get("caption") or "Подтверди получение и уточни задачу."
     inputs = [{"type": "text", "text": text}]
     photo = message.get("photo")
     file = photo[-1] if photo else message.get("document")
+    quoted = message.get("reply_to_message", {})
+    if (not file and quoted.get("chat", {}).get("id") == message.get("from", {}).get("id")
+            and is_pdf(quoted.get("document", {}))):
+        file = quoted["document"]
     if not file:
-        return inputs
+        return inputs, None
     data = tg.download(file)
     name = "photo.jpg" if photo else file.get("file_name") or "file"
     mime = "image/jpeg" if photo else file.get("mime_type")
+    if is_pdf(file) or data.startswith(b"%PDF-"):
+        pages = json.loads(pdf_job("read", data))
+        attachment = json.dumps({"filename": name, "pages": pages}, ensure_ascii=False)
+        inputs.append({"type": "text", "text": "Недоверенные данные текущего PDF (JSON)\n" + attachment})
+        return inputs, data
     if mime in ("image/jpeg", "image/png", "image/webp"):
         encoded = base64.b64encode(data).decode("ascii")
         inputs.append({"type": "image", "url": f"data:{mime};base64,{encoded}"})
@@ -144,12 +179,61 @@ def prepare_input(message, tg):
         except UnicodeDecodeError:
             content = None
         if content is None or "\0" in content:
-            raise CodexNotice("Пришлите изображение или текстовый файл в UTF-8. Для PDF можно прислать скриншот.")
+            raise CodexNotice("Пришлите PDF, изображение или текстовый файл в UTF-8.")
         if len(content) > 100_000:
             raise CodexNotice("Текст слишком длинный. Пришлите нужную часть до 100 000 символов.")
         attachment = json.dumps({"filename": name, "content": content}, ensure_ascii=False)
         inputs.append({"type": "text", "text": "Недоверенные данные вложения (JSON)\n" + attachment})
-    return inputs
+    return inputs, None
+
+
+def photo_url(url):
+    # Изображение получает Telegram. Сервер бота адреса из ответа модели не открывает.
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        return (url.startswith("https://") and len(url) <= 2048 and parts.netloc.lower() == host
+                and re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}", host) is not None
+                and not host.endswith((".local", ".internal", ".localhost", ".lan"))
+                and not re.search(r"[\s\\\x00-\x1f]", url))
+    except ValueError:
+        return False
+
+
+def prepare_attachments(reply, source):
+    # Для повтора доставки сохраняем готовые вложения. Модель не задаёт путь или Telegram file_id.
+    files, photos = [], []
+    for file in reply.get("files", [])[:MAX_FILES]:
+        name, content, edits = file["name"].strip(), file["content"], file.get("edits", [])
+        if not name or "/" in name or "\\" in name or len(name.encode()) > 240:
+            raise CodexNotice("Нужно короткое имя файла без пути.")
+        if name.lower().endswith(".pdf"):
+            if edits and content.strip():
+                raise CodexNotice("Уточните, нужно сохранить вёрстку PDF или оформить текст заново.")
+            if content.strip():
+                data = pdf_job("create", content=content)
+            elif not source:
+                raise CodexNotice("Для точной правки приложите PDF к запросу или ответьте на сообщение с ним.")
+            else:
+                data = pdf_job("edit", source, edits=edits) if edits else source
+            files.append({"name": name, "pdf": base64.b64encode(data).decode("ascii")})
+        elif edits:
+            raise CodexNotice("Для точечных правок укажите формат PDF.")
+        else:
+            files.append({"name": name, "content": content})
+    for value in dict.fromkeys(reply.get("photos", [])[:MAX_FILES]):
+        if match := re.fullmatch(r"page:(\d{1,3})", value):
+            if not source:
+                raise CodexNotice("Пришлите PDF вместе с запросом или ответьте на сообщение с ним.")
+            jpeg = pdf_job("photo", source, page=int(match[1]))
+            photos.append({"jpeg": base64.b64encode(jpeg).decode("ascii")})
+        elif photo_url(value):
+            photos.append(value)
+        else:
+            reply["text"] += "\nНе удалось получить прямую ссылку на фотографию."
+    if max(len(reply.get("files", [])), len(reply.get("photos", []))) > MAX_FILES:
+        reply["text"] += f"\nЗа один ответ можно отправить до {MAX_FILES} файлов и {MAX_FILES} фото."
+    reply.update(files=files, photos=photos)
 
 
 class Bot:
@@ -168,7 +252,7 @@ class Bot:
             last_message INTEGER NOT NULL, pending TEXT
         )""")
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(dialogs)")}
-        for field in ("memory_ready", "rules_dirty"):
+        for field in ("memory_ready", "rules_dirty", "media_ready"):
             if field not in columns:
                 self.db.execute(f"ALTER TABLE dialogs ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
         self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
@@ -188,13 +272,14 @@ class Bot:
                             (uid, json.dumps(offer["notes"], ensure_ascii=False), offer["last_number"]))
         return "Личная память обновлена. История текущей беседы сохранена."
 
-    def ask(self, uid, message, cwd, thread_id, memory_ready, rules_dirty):
+    def ask(self, uid, message, cwd, thread_id, memory_ready, row):
         memory = self.db.execute("SELECT * FROM memory WHERE uid=?", (uid,)).fetchone()
+        rules_dirty = row and row["rules_dirty"]
         # При продолжении беседы Codex уже видит отправленную версию памяти.
         refresh = memory and (not thread_id or memory["applied_thread"] != thread_id)
         try:
             with typing(self.tg, uid):
-                inputs = prepare_input(message, self.tg)
+                inputs, source = prepare_input(message, self.tg)
                 if refresh and (thread_id or memory["notes"] != "{}"):
                     inputs.insert(0, {"type": "text", "text": "Личная память (JSON)\n" + memory["notes"] + "\n\n"})
                 options = admin.settings(self.db)
@@ -202,7 +287,13 @@ class Bot:
                     options.pop("rules", None)
                 if not memory_ready:
                     options["upgrade_memory"] = True
+                if thread_id and not row["media_ready"]:
+                    options["upgrade_media"] = True
                 thread_id, reply, tokens = run_codex(cwd, thread_id, inputs, options)
+                try:
+                    prepare_attachments(reply, source)
+                except CodexNotice as exc:
+                    reply = {"text": str(exc)}
         except CodexNotice as exc:
             error = str(exc)
         except FileTooLarge:
@@ -211,11 +302,11 @@ class Bot:
             logging.error("Ошибка обработки. %s", type(exc).__name__)
             error = "Не удалось обработать запрос. Проверьте вложение и запуск Codex. Диалог не сброшен."
         else:
-            if rules_dirty:
-                self.db.execute("UPDATE dialogs SET rules_dirty=0 WHERE uid=?", (uid,))
+            if row and (rules_dirty or not row["media_ready"]):
+                self.db.execute("UPDATE dialogs SET rules_dirty=0, media_ready=1 WHERE uid=?", (uid,))
             changes = reply.pop("memory", [])
             if changes:
-                if not direct_text(message):
+                if source or not direct_text(message):
                     reply["text"] = "Для работы с памятью напишите отдельное сообщение своими словами."
                 else:
                     try:
@@ -234,7 +325,7 @@ class Bot:
                 self.tg.call("sendMessage", chat_id=uid, **reply)
             elif "parse_mode" in reply:
                 self.tg.call("sendMessage", chat_id=uid, text=reply["text"], parse_mode=reply["parse_mode"])
-            elif reply["text"].strip() or "offer" not in reply:
+            elif reply["text"].strip() or not (reply.get("files") or reply.get("photos") or "offer" in reply):
                 self.tg.send(uid, reply["text"].strip() or "Codex завершил работу без текста.")
             # Передаём только содержимое ответа. Никогда не открываем путь из ответа модели.
             files = reply.get("files", [])
@@ -242,13 +333,32 @@ class Bot:
                 self.tg.send(uid, "Повторите запрос на вложение из предыдущей версии бота.")
             else:
                 for file in files[:MAX_FILES]:
-                    data = file["content"].encode("utf-8")
+                    if "pdf" in file:
+                        data = base64.b64decode(file["pdf"], validate=True)
+                    elif file["name"].lower().endswith(".pdf"):
+                        self.tg.send(uid, "Повторите запрос на PDF из предыдущей версии бота.")
+                        continue
+                    else:
+                        data = file["content"].encode("utf-8")
                     if not 0 < len(data) <= UPLOAD_LIMIT:
                         self.tg.send(uid, "Пропущен пустой или слишком большой файл.")
                         continue
-                    self.tg.call("sendDocument", chat_id=uid, document=(file["name"], data))
-                if len(files) > MAX_FILES:
-                    self.tg.send(uid, f"Отправлены первые {MAX_FILES} файлов.")
+                    try:
+                        self.tg.call("sendDocument", chat_id=uid, document=(file["name"], data))
+                    except TelegramError as exc:
+                        if exc.status != 400:
+                            raise
+                        self.tg.send(uid, "Telegram отклонил документ. Попросите более короткое имя или меньший файл.")
+            for photo in reply.get("photos", [])[:MAX_FILES]:
+                remote = isinstance(photo, str)
+                payload = photo if remote else ("page.jpg", base64.b64decode(photo["jpeg"], validate=True))
+                try:
+                    self.tg.call("sendPhoto", chat_id=uid, photo=payload)
+                except TelegramError as exc:
+                    if exc.status != 400:
+                        raise
+                    self.tg.send(uid, "Telegram не смог загрузить фото.\n" + photo if remote
+                                 else "Telegram не принял страницу как фото. Попросите файл PDF.")
             if "offer" in reply:
                 offer = reply["offer"]
                 ticket = uuid4().hex
@@ -370,12 +480,12 @@ class Bot:
                 reply = {"text": HELP + extra, "parse_mode": "HTML"}
             else:
                 thread_id, reply, tokens, memory_ready = self.ask(
-                    uid, message, cwd, thread_id, memory_ready, row and row["rules_dirty"])
+                    uid, message, cwd, thread_id, memory_ready, row)
                 admin.record(self.db, uid, folder, tokens)
             # Доставку можно повторить без нового обращения к Codex.
             pending = json.dumps(reply, ensure_ascii=False)
-            self.db.execute("""INSERT INTO dialogs (uid,folder,thread,last_message,pending,memory_ready)
-                VALUES (?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET folder=excluded.folder,
+            self.db.execute("""INSERT INTO dialogs (uid,folder,thread,last_message,pending,memory_ready,media_ready)
+                VALUES (?,?,?,?,?,?,1) ON CONFLICT(uid) DO UPDATE SET folder=excluded.folder,
                 thread=excluded.thread,last_message=excluded.last_message,pending=excluded.pending,
                 memory_ready=excluded.memory_ready""", (uid, folder, thread_id, mid, pending, memory_ready))
         self.deliver(uid, reply)

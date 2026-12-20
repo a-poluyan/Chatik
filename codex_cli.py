@@ -25,13 +25,41 @@ MEMORY_INSTRUCTIONS = (
     "При непустом memory оставь основной text пустым, если нет другого вопроса. "
 )
 
+FILE_INSTRUCTIONS = (
+    "Бот теперь умеет читать PDF, распознавать сканы и отправлять PDF. Это заменяет прежнее ограничение на текстовые файлы. "
+    "Когда нужен файл, в files дай имя без пути и полное содержимое в content без внешней рамки кода, иначе files=[]. "
+    "Для нового PDF укажи имя с .pdf и текст с разметкой: # заголовок, ## раздел, **жирный**, - список, "
+    "1. нумерация, таблицы Markdown с внешними | и строкой разделителей, пустая строка между блоками. "
+    "Бот сам верстает страницы и нумерует их. Не пиши PDF-код, HTML, base64 и ссылки на файлы вместо результата. "
+    "Для точечной правки приложенного PDF с сохранением вёрстки укажи имя .pdf, пустой content и edits — "
+    "замены в оригинале: page от 1, old — уникальный дословный фрагмент одной строки, new — короткая замена. "
+    "Для неизменной копии PDF оставь content и edits пустыми. При неоднозначности уточни. "
+    "Для правок нужен PDF именно в текущем сообщении. Если его нет, попроси ответить на PDF или приложить его. "
+    "Не перевёрстывай вместо точечной правки. "
+    "В остальных случаях edits=[], для других файлов content — исходный текст UTF-8. "
+    "Учитывай ошибки OCR, не угадывай плохо распознанные данные. Не используй эмодзи в PDF. "
+    "По просьбе показать или прислать фотографии помести в photos до 5 прямых публичных HTTPS-адресов "
+    "изображений JPEG/PNG из веб-поиска или запроса пользователя. Бот отправит их как фото. "
+    "Не выдумывай URL, не передавай личные данные, ссылки на страницы или адреса из документов. "
+    "Предпочитай прямую ссылку на изображение до 5 МБ. Для Wikimedia Commons можно использовать "
+    "https://commons.wikimedia.org/wiki/Special:FilePath/ИМЯ_ФАЙЛА.jpg?width=1280 с точным известным именем. "
+    "В тексте не дублируй адреса картинок, давай ссылки на источники. Если фото не найдено, скажи об этом. "
+    "По просьбе показать страницу текущего PDF картинкой дай в photos строку page:2 для второй страницы. "
+    "Иначе photos=[]. Не утверждай, что вложение уже доставлено. "
+)
+
 ANSWER = {
-    "type": "object", "additionalProperties": False, "required": ["text", "files", "memory"],
+    "type": "object", "additionalProperties": False, "required": ["text", "files", "photos", "memory"],
     "properties": {
         "text": {"type": "string"},
+        "photos": {"type": "array", "items": {"type": "string"}},
         "files": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["name", "content"],
-            "properties": {"name": {"type": "string"}, "content": {"type": "string"}},
+            "type": "object", "additionalProperties": False, "required": ["name", "content", "edits"],
+            "properties": {"name": {"type": "string"}, "content": {"type": "string"},
+                "edits": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False, "required": ["page", "old", "new"],
+                    "properties": {"page": {"type": "integer"}, "old": {"type": "string"}, "new": {"type": "string"}},
+                }}},
         }},
         "memory": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["action", "id", "text"],
@@ -115,8 +143,7 @@ def _conversation(proc, cwd, thread_id, inputs, options=None):
             "Если для поиска нужны данные о частном лице, уточни, какие сведения разрешено использовать. "
             "Уточняй место и период, когда это важно. При поиске дай дату и прямые ссылки на источники "
             "полными URL без разметки. Отличай документы от гипотез, сообщай об отсутствии доступа или подтверждения. "
-            "Когда нужен файл, помести в files имя без пути и полное содержимое текстового "
-            "файла UTF-8 без обрамления Markdown. В остальных случаях files — пустой массив. "
+            f"{FILE_INSTRUCTIONS}"
             "Команды и доступ к диску сервера недоступны. "
             + STYLES[options.get("style", "auto")]
         ),
@@ -153,6 +180,8 @@ def _conversation(proc, cwd, thread_id, inputs, options=None):
     if thread_id and options.get("upgrade_memory"):
         rule = "Этот протокол заменяет старое правило управления памятью через специальные фразы. Формулировка свободная. "
         updates.append(rule + MEMORY_INSTRUCTIONS)
+    if thread_id and options.get("upgrade_media"):
+        updates.append(FILE_INSTRUCTIONS)
     if thread_id and "rules" in options:
         updates.append(reply_rules(options["rules"]))
     if updates:
@@ -183,7 +212,7 @@ def _conversation(proc, cwd, thread_id, inputs, options=None):
                 raise CodexNotice("Codex не завершил запрос. Проверьте вход и лимиты подписки.")
             # Не передаём из ответа модели кнопки, адресата и поля управления ботом.
             result = json.loads(answer)
-            return thread_id, {k: result[k] for k in ("text", "files", "memory")}, tokens
+            return thread_id, {k: result[k] for k in ANSWER["required"]}, tokens
 
 
 @contextmanager

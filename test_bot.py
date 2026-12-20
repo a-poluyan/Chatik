@@ -1,5 +1,6 @@
 """Автономные проверки. Настоящие Telegram и OpenAI не вызываются."""
 
+import base64
 import io
 import json
 import os
@@ -60,6 +61,68 @@ class BotTests(unittest.TestCase):
             app.handle(message(10, mid, text="продолжай"))
             self.assertEqual(ask.call_args.args[1], "previous")
         self.assertEqual([c.args[3].get("upgrade_memory", False) for c in ask.call_args_list], [True, True, False])
+        self.assertEqual([c.args[3].get("upgrade_media", False) for c in ask.call_args_list], [True, True, False])
+
+    @patch("bot.run_codex")
+    def test_pdf_reply_retry_and_photos(self, ask):
+        tg, root = Mock(), self.workspace()
+        app = bot.Bot(root, {10, 20}, tg)
+        self.addCleanup(app.db.close)
+        source = bot.pdf_job("create", content="# План\nДата 15 мая")
+        tg.download.return_value = source
+        url = "https://images.example.org/test.jpg"
+        request = message(10, 1, text="Поменяй дату и покажи исходную страницу", reply_to_message=message(
+            10, 2, document={"file_id": "original", "file_name": "План.PDF"}))
+        ask.return_value = ("abc", {"text": "", "photos": ["page:1", url], "files": [
+            {"name": "План.pdf", "content": "", "edits": [{"page": 1, "old": "15 мая", "new": "18 мая"}]}]}, 17)
+
+        def network(method, **params):
+            if method == "sendDocument":
+                raise OSError("offline")
+
+        tg.call.side_effect = network
+        with self.assertRaises(OSError):
+            app.handle(request)
+        self.assertIn("15 мая", ask.call_args.args[2][1]["text"])
+        self.assertNotIn("original", str(ask.call_args))
+        tg.call.side_effect = None
+        app.handle(request)
+        self.assertEqual((ask.call_count, tg.download.call_count), (1, 1))
+        sent = [c.kwargs for c in tg.call.call_args_list if c.args[0] == "sendDocument"]
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(sent[0]["chat_id"], 10)
+        result = json.loads(bot.pdf_job("read", sent[0]["document"][1]))
+        self.assertIn("18 мая", result[0]["text"])
+        self.assertNotIn("15 мая", result[0]["text"])
+        photos = [c.kwargs["photo"] for c in tg.call.call_args_list if c.args[0] == "sendPhoto"]
+        self.assertTrue(photos[0][1].startswith(b"\xff\xd8"))
+        self.assertEqual(photos[1], url)
+        self.assertFalse(tg.send.called)
+        self.assertIsNone(app.db.execute("SELECT pending FROM dialogs WHERE uid=10").fetchone()[0])
+        ask.return_value = ("def", {"text": "", "photos": ["page:1"]}, 5)
+        app.handle(message(20, 1, text="Покажи", reply_to_message=request["reply_to_message"]))
+        self.assertEqual(tg.download.call_count, 1)
+        self.assertIn("Пришлите PDF", tg.send.call_args.args[1])
+
+    def test_web_photos_and_fallback(self):
+        tg = Mock()
+        app = bot.Bot(self.workspace(), {10}, tg)
+        self.addCleanup(app.db.close)
+        url = "https://images.example.org/photo.jpg?width=900"
+        for value in ["file:///etc/hosts", "http://example.org/a", "https://localhost/a", "https://10.1.1.2",
+                      "https://a@b.org/a", "https://example.org:8080/a", "https://[::1]/a", "page:1"]:
+            self.assertFalse(bot.photo_url(value))
+        reply = {"text": "", "photos": [url, url, "https://images.example.org/other.jpg"]}
+        bot.prepare_attachments(reply, None)
+        tg.call.side_effect = [TelegramError(400), True]
+        app.deliver(10, reply)
+        self.assertEqual(tg.call.call_count, 2)
+        self.assertIn(url, tg.send.call_args.args[1])
+        self.assertFalse(tg.download.called)
+        tg.call.side_effect = [TelegramError(400), True]
+        app.deliver(10, {"text": "", "files": [{"name": "тест.csv", "content": "a,b"}], "photos": [url]})
+        self.assertIn("отклонил документ", tg.send.call_args.args[1])
+        tg.call.assert_called_with("sendPhoto", chat_id=10, photo=url)
 
     @patch("bot.run_codex")
     def test_contextual_memory(self, ask):
@@ -395,7 +458,7 @@ class CodexTests(unittest.TestCase):
         }
         events = [{"id": 1, "result": {}}, {"id": 2, "result": {"account": {"type": auth}}},
                   {"id": 3, "result": state}, {"id": 4, "result": {"turn": {"id": "t"}}}]
-        if resume and (upgrade or "rules" in options):
+        if resume and (upgrade or "rules" in options or options.get("upgrade_media")):
             events.insert(3, {"id": 5, "result": {}})
         for who, amount in [(thread, 100), (thread, 130), ("other", 999)]:
             events.append({"method":"thread/tokenUsage/updated", "params":{"threadId":who, "turnId":"t",
@@ -403,7 +466,7 @@ class CodexTests(unittest.TestCase):
         for who, phase in [(thread, "final_answer"), ("other", "final_answer"), (thread, "commentary")]:
             events.append({"method": "item/completed", "params": {"threadId": who, "turnId": "t",
                            "item": {"type": "agentMessage", "phase": phase, "text": json.dumps({
-                               "text": who + phase, "files": [], "memory": [], "reply_markup": {}, "offer": {}})}}})
+                               "text": who + phase, "files": [], "photos": [], "memory": [], "reply_markup": {}, "offer": {}})}}})
         events.append({"method": "turn/completed", "params": {"threadId": thread,
                        "turn": {"id": "t", "status": "completed"}}})
         self.proc.stdout = io.StringIO("\n".join(map(json.dumps, events)))
@@ -429,7 +492,7 @@ class CodexTests(unittest.TestCase):
         self.assertNotIn("thread/inject_items", self.proc.stdin.getvalue())
 
     def test_protocol(self):
-        self.assertEqual(self.exchange(local=True), ("saved", {"text":"savedfinal_answer", "files":[], "memory":[]}, 130))
+        self.assertEqual(self.exchange(local=True), ("saved", {"text":"savedfinal_answer", "files":[], "photos":[], "memory":[]}, 130))
         packets = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
         self.assertEqual(packets[3]["method"], "thread/resume")
         self.assertEqual(packets[3]["params"]["threadId"], "saved")
@@ -442,6 +505,12 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(packets[4]["params"]["model"], "gpt-6.3-astra")
         self.assertEqual(packets[4]["params"]["effort"], "low")
         self.assertIn("memory", packets[4]["params"]["outputSchema"]["required"])
+        self.assertIn("photos", packets[4]["params"]["outputSchema"]["required"])
+        self.assertIn("edits", packets[4]["params"]["outputSchema"]["properties"]["files"]["items"]["required"])
+        self.assertIn(codex_cli.FILE_INSTRUCTIONS, packets[3]["params"]["developerInstructions"])
+        self.exchange(upgrade_media=True)
+        upgrade = json.loads(self.proc.stdin.getvalue().splitlines()[4])
+        self.assertEqual(upgrade["params"]["items"][0]["content"][0]["text"], codex_cli.FILE_INSTRUCTIONS)
         self.assertEqual([p["method"] for p in packets].count("turn/start"), 1)
         self.exchange(upgrade=True)
         packets = list(map(json.loads, self.proc.stdin.getvalue().splitlines()))
@@ -473,7 +542,88 @@ class CodexTests(unittest.TestCase):
                 self.assertEqual(command[command.index(name)-1], "--disable")
 
 
+class PdfTests(unittest.TestCase):
+    def test_create_and_paginate(self):
+        import pdf_worker as worker
+        markup = ('# Заказы\n## План\n- **Сверить** остатки\n1. Отправить <img src="local.jpg"/>\n'
+                  '| Позиция | Цена |\n| --- | --- |\n' + ''.join(f'| Товар {i} | {i} руб. |\n' for i in range(60)))
+        reply = {"text": "", "files": [{"name": "Заказы.PDF", "content": markup}]}
+        bot.prepare_attachments(reply, None)
+        document = base64.b64decode(reply["files"][0]["pdf"])
+        self.assertTrue(document.startswith(b"%PDF-"))
+        with worker.pdf.open(stream=document) as pdf:
+            self.assertGreater(len(pdf), 1)
+            for i, page in enumerate(pdf, 1):
+                content = page.get_text()
+                self.assertIn(f"Страница {i}", content)
+                self.assertIn("Позиция", content)
+            self.assertIn('<img src="local.jpg"/>', pdf[0].get_text())
+            self.assertIn("Товар 59", pdf[-1].get_text())
+            self.assertFalse(pdf[0].get_images())
+
+    def test_ocr_and_scan_edit(self):
+        import pdf_worker as worker
+        with worker.pdf.open() as doc, worker.pdf.open() as source:
+            original = source.new_page(width=460, height=260)
+            original.insert_text((32, 90), "Проверка 2026", fontname="test", fontsize=24,
+                                 fontfile=str(worker.font_path()))
+            original.insert_text((32, 160), "Sample OCR", fontsize=22)
+            page = doc.new_page(width=460, height=260)
+            page.insert_image(page.rect, stream=original.get_pixmap(dpi=180).tobytes())
+            self.assertFalse(page.get_text().strip())
+            data = doc.tobytes()
+        result = json.loads(bot.pdf_job("read", data))[0]
+        self.assertTrue(result["ocr"])
+        self.assertIn("Проверка 2026", result["text"])
+        self.assertIn("Sample OCR", result["text"])
+        changed = bot.pdf_job("edit", data, edits=[{"page": 1, "old": "2026", "new": "2027"}])
+        self.assertIn("2027", json.loads(bot.pdf_job("read", changed))[0]["text"])
+
+    def test_exact_edits_and_rejections(self):
+        import pdf_worker as worker
+        original = worker.create("# Заявка\nСрок 15 мая\nСрок оплаты\n" + "Строка для проверки\n" * 40)
+        copy = {"text": "", "files": [{"name": "копия.pdf", "content": "", "edits": []}]}
+        bot.prepare_attachments(copy, original)
+        self.assertEqual(base64.b64decode(copy["files"][0]["pdf"]), original)
+        params = {"mode": "edit", "edits": [{"page": 1, "old": "15 мая", "new": "18 мая"}]}
+        changed = worker.process(params, original)
+        with worker.pdf.open(stream=original) as a, worker.pdf.open(stream=changed) as b:
+            self.assertEqual(len(a), len(b))
+            self.assertEqual(a[1].get_pixmap().samples, b[1].get_pixmap().samples)
+            self.assertEqual(a[0].search_for("Заявка"), b[0].search_for("Заявка"))
+            self.assertFalse(b[0].search_for("15 мая"))
+            self.assertTrue(b[0].search_for("18 мая"))
+            encrypted = a.tobytes(encryption=worker.pdf.PDF_ENCRYPT_AES_256, owner_pw="sample", user_pw="read")
+        for old, new in [("Срок", "Итог"), ("15 мая", "Новый текст не помещается"), ("Нет", "Да")]:
+            params["edits"] = [{"page": 1, "old": old, "new": new}]
+            with self.assertRaises(worker.Notice):
+                worker.process(params, original)
+        for bad in (b"not a PDF", encrypted):
+            with self.assertRaises(codex_cli.CodexNotice):
+                bot.pdf_job("read", bad)
+        with self.assertRaises(worker.Notice):
+            worker.process({"mode": "photo", "page": 0}, original)
+
+
 class TelegramTests(unittest.TestCase):
+    @patch("telegram_api.HTTPSConnection")
+    def test_pdf_and_photo_wire_format(self, connection):
+        tg, conn = Telegram("stub"), connection.return_value
+        conn.getresponse.side_effect = lambda: Mock(status=200, read=lambda: b'{"ok":true,"result":true}')
+        for key, mime, filename, data in [("photo", "image/jpeg", "page.jpg", b"\xff\xd8\x00\x02"),
+                                          ("document", "application/pdf", "Счёт.pdf", b"%PDF-1.7\n\x00")]:
+            tg.call("send" + key.title(), chat_id=9, **{key: (filename, data)})
+            _, path, body, headers = conn.request.call_args.args
+            self.assertEqual(path, "/botstub/send" + key.title())
+            header = ("Content-Type: " + headers["Content-Type"] + "\r\n\r\n").encode()
+            part = list(BytesParser(policy=policy.default).parsebytes(header + b"".join(body)).iter_parts())[1]
+            self.assertEqual(part.get_param("name", header="Content-Disposition"), key)
+            self.assertEqual(part.get_content_type(), mime)
+            self.assertEqual(part.get_payload(decode=True), data)
+        url = "https://images.example.org/p.jpg"
+        tg.call("sendPhoto", chat_id=9, photo=url)
+        self.assertEqual(json.loads(conn.request.call_args.args[2]), {"chat_id": 9, "photo": url})
+
     @patch("telegram_api.HTTPSConnection")
     def test_transport(self, connection):
         tg = Telegram("stub")

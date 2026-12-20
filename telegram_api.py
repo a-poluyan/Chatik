@@ -39,9 +39,10 @@ class Telegram:
         finally:
             conn.close()
 
-    def call(self, method, *, document=None, **fields):
-        if document is not None:
-            body, headers = multipart(fields["chat_id"], *document)
+    def call(self, method, **fields):
+        key = {"sendDocument": "document", "sendPhoto": "photo"}.get(method)
+        if isinstance(fields.get(key), tuple):
+            body, headers = multipart(fields["chat_id"], key, *fields[key])
         else:
             body, headers = json.dumps(fields).encode(), {"Content-Type": "application/json"}
         typing = method == "sendChatAction"
@@ -80,14 +81,16 @@ class Telegram:
         return data
 
 
-def multipart(uid, name, data):
+def multipart(uid, key, name, data):
     name = re.sub(r'[^\w. ()-]', '_', name)
+    mime = "image/jpeg" if key == "photo" else (
+        "application/pdf" if name.lower().endswith(".pdf") else "application/octet-stream")
     boundary = secrets.token_hex(24)
     prefix = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'
         f'{uid}\r\n--{boundary}\r\n'
-        f'Content-Disposition: form-data; name="document"; filename="{name}"\r\n'
-        'Content-Type: application/octet-stream\r\n\r\n'
+        f'Content-Disposition: form-data; name="{key}"; filename="{name}"\r\n'
+        f'Content-Type: {mime}\r\n\r\n'
     ).encode()
     body = (prefix, data, f'\r\n--{boundary}--\r\n'.encode())
     return body, {"Content-Type": "multipart/form-data; boundary=" + boundary,
