@@ -155,6 +155,18 @@ class BotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bot.memory_result(row, bad)
 
+    def test_start_and_help_by_role(self):
+        tg = Mock()
+        app = bot.Bot(self.workspace(), {10, 20}, tg, admin_id=10)
+        self.addCleanup(app.db.close)
+        self.assertNotRegex(bot.HELP, r"/settings|/usage")
+        admin_commands = "\n\n/settings — настройки Chatik\n/usage — расход по аккаунтам"
+        for mid, command in enumerate(("/start", "/help"), 1):
+            for uid, extra in ((10, admin_commands), (20, "")):
+                tg.reset_mock()
+                app.handle(message(uid, mid, text=command))
+                tg.call.assert_called_once_with("sendMessage", chat_id=uid, text=bot.HELP + extra, parse_mode="HTML")
+
     @patch("admin.cli_info")
     @patch("bot.run_codex")
     def test_admin_only_and_untrusted_data(self, ask, info):

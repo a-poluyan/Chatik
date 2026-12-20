@@ -17,14 +17,21 @@ import admin
 from codex_cli import CodexNotice, run_codex
 from telegram_api import DOWNLOAD_MB, UPLOAD_LIMIT, FileTooLarge, Telegram, TelegramError
 
-HELP = ("Пришлите вопрос, фото или документ с заданием в подписи. Чтобы получить файл, "
-        "укажите нужный формат. Для новой беседы напишите «Начни новый диалог» или /new. "
-        "Личная память сохранится.\n\n"
-        "У каждого аккаунта своя память. Можно сослаться на разговор, например «Сохрани второй рецепт "
-        "на будущее», спросить «Что ты помнишь обо мне?» или попросить забыть запись. "
-        "Проверьте предложение и подтвердите кнопкой до следующего сообщения. Не сохраняйте секреты.\n\n"
-        "Для свежих данных и проверки источников я могу искать в интернете. "
-        "Не включайте в поисковые запросы секреты и личные данные.")
+HELP = """Задайте вопрос или просто пообщайтесь со мной как с другом или помощником.
+
+📎 <b>Файлы</b>
+Пришлите фото или документ и напишите, что с ним сделать. По Вашей просьбе я могу отправить результат файлом.
+
+🧠 <b>Память</b>
+«Запомни, что я не ем лук»
+«Что ты помнишь обо мне?»
+«Забудь про лук»
+
+Изменения памяти подтвердите кнопкой до следующего сообщения.
+
+💬 /new — начать новый диалог. Из прошлых бесед я буду помнить только то, что Вы попросили сохранить.
+
+🔒 Не присылайте пароли и конфиденциальные данные."""
 MAX_FILES = 5
 MEMORY_LIMIT = 1500
 
@@ -225,6 +232,8 @@ class Bot:
         try:
             if "reply_markup" in reply and uid == self.admin_id:
                 self.tg.call("sendMessage", chat_id=uid, **reply)
+            elif "parse_mode" in reply:
+                self.tg.call("sendMessage", chat_id=uid, text=reply["text"], parse_mode=reply["parse_mode"])
             elif reply["text"].strip() or "offer" not in reply:
                 self.tg.send(uid, reply["text"].strip() or "Codex завершил работу без текста.")
             # Передаём только содержимое ответа. Никогда не открываем путь из ответа модели.
@@ -358,7 +367,7 @@ class Bot:
                 reply = {"text": admin.usage(self.db, self.ids, uid, self.root)}
             elif command in ("/start", "/help") or not (text or message.get("photo") or message.get("document")):
                 extra = "\n\n/settings — настройки Chatik\n/usage — расход по аккаунтам" if uid == self.admin_id else ""
-                reply = {"text": HELP + extra}
+                reply = {"text": HELP + extra, "parse_mode": "HTML"}
             else:
                 thread_id, reply, tokens, memory_ready = self.ask(
                     uid, message, cwd, thread_id, memory_ready, row and row["rules_dirty"])
