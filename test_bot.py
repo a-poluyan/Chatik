@@ -272,20 +272,36 @@ class BotTests(unittest.TestCase):
         app = bot.Bot(root, {30, 20, 10}, tg, 10)
         self.addCleanup(app.db.close)
         info.return_value = {"rateLimits": {
-            "primary": {"usedPercent": 17, "windowDurationMins": 300, "resetsAt": 1800000000},
-            "secondary": {"windowDurationMins": 10080, "resetsAt": 1800200000}}}
+            "primary": {"usedPercent": 71, "windowDurationMins": 300, "resetsAt": 1800000000},
+            "secondary": {"usedPercent": 17, "windowDurationMins": 10080, "resetsAt": 1798126200}}}
         app.handle(message(10, 7, text="/usage"))
         report = tg.send.call_args.args[1]
-        for part in ["Чатов 2 · сообщений 3 · токенов 30", "20\nЧатов 1", "30\nЧатов 0",
-                     "Chatik — 43", "5 часов · сброс", "Неделя · сброс"]:
+        for part in ["Чатов 2 · сообщений 3 · токенов 30", "20\nЧатов 1", "30\nЧатов 0"]:
             self.assertIn(part, report)
-        self.assertNotRegex(report.lower(), r"%|процент")
+        self.assertEqual(report.splitlines()[-3:], ["Всего токенов Chatik — 43", "",
+                                                    "Осталось 83% лимита · сброс 24.12 в 18:30 МСК"])
+        self.assertNotRegex(report, r"Подписка|Неделя|5 часов")
         app.callback({"from": {"id": 10}, "message": message(10, 8), "id": "q", "data": "usage"})
         tg.send.assert_called_with(10, report)
-        info.return_value = {"rateLimits": {"primary": {"usedPercent": 17}}}
-        self.assertIn("Нет данных о времени сброса", admin.usage(app.db, app.ids, 10, root))
+        info.side_effect = codex_cli.CodexNotice("offline")
+        with self.assertLogs(level="WARNING"):
+            offline = admin.usage(app.db, app.ids, 10, root)
+        self.assertEqual(offline.splitlines()[:-1], report.splitlines()[:-1])
+        self.assertTrue(offline.endswith("Данные о лимите сейчас недоступны."))
         self.assertEqual(ask.call_count, 4)
         self.assertEqual(info.call_args.args[1], "account/rateLimits/read")
+
+    @patch("admin.cli_info")
+    def test_weekly_limit(self, info):
+        window = {"windowDurationMins": 10080, "usedPercent": 0, "resetsAt": 1798149600}
+        info.return_value = {"rateLimits": {"primary": window, "secondary": None}}
+        self.assertEqual(admin.weekly_limit("."), "Осталось 100% лимита · сброс 25.12 в 01:00 МСК")
+        window.update(usedPercent=100, resetsAt=None)
+        self.assertEqual(admin.weekly_limit("."), "Осталось 0% лимита · время сброса неизвестно")
+        window.update(usedPercent=None, resetsAt=1798149600)
+        self.assertEqual(admin.weekly_limit("."), "Данные о лимите сейчас недоступны.")
+        window.update(usedPercent=20, windowDurationMins=300)
+        self.assertEqual(admin.weekly_limit("."), "Данные о лимите сейчас недоступны.")
 
     def test_accounts_files_restart_and_retry(self):
         root = self.workspace()

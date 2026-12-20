@@ -2,7 +2,7 @@
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from codex_cli import cli_info
 
@@ -126,6 +126,26 @@ def number(n):
     return f"{n:,}".replace(",", " ")
 
 
+def weekly_limit(cwd):
+    try:
+        limits = cli_info(cwd, "account/rateLimits/read")["rateLimits"]
+        for key in ("primary", "secondary"):
+            window = limits.get(key) or {}
+            if window.get("windowDurationMins") != 7 * 24 * 60:
+                continue
+            used = window.get("usedPercent")
+            if used is None or not 0 <= used <= 100:
+                continue
+            left = f"Осталось {100 - used}% лимита"
+            if not window.get("resetsAt"):
+                return f"{left} · время сброса неизвестно"
+            reset = datetime.fromtimestamp(window["resetsAt"], timezone(timedelta(hours=3)))
+            return f"{left} · сброс {reset:%d.%m} в {reset:%H:%M} МСК"
+    except Exception as exc:
+        logging.warning("Лимиты недоступны. %s", type(exc).__name__)
+    return "Данные о лимите сейчас недоступны."
+
+
 def usage(db, ids, admin, cwd):
     data = {r[0]: r[1:] for r in db.execute("""SELECT uid,count(*),sum(messages),
             coalesce(sum(tokens),0),count(*)-count(tokens) FROM usage GROUP BY uid""")}
@@ -137,19 +157,5 @@ def usage(db, ids, admin, cwd):
         if missing:
             lines.append(f"Чатов без данных о токенах — {missing}")
     lines += ["", f"Всего токенов Chatik — {number(sum(row[2] for row in data.values()))}",
-              "", "Подписка · все устройства и приложения"]
-    try:
-        limits = cli_info(cwd, "account/rateLimits/read")["rateLimits"]
-        windows = []
-        for key in ("primary", "secondary"):
-            w = limits.get(key)
-            if w and w.get("resetsAt"):
-                minutes = w.get("windowDurationMins")
-                title = {300: "5 часов", 10080: "Неделя"}.get(minutes, f"{minutes} мин" if minutes else "Лимит")
-                reset = datetime.fromtimestamp(w["resetsAt"]).astimezone().strftime("%d.%m %H:%M UTC%z")
-                windows.append(f"{title} · сброс {reset}")
-        lines.extend(windows or ["Нет данных о времени сброса."])
-    except Exception as exc:
-        logging.warning("Лимиты недоступны. %s", type(exc).__name__)
-        lines.append("Сейчас лимиты недоступны.")
+              "", weekly_limit(cwd)]
     return "\n".join(lines)
