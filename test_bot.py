@@ -177,6 +177,7 @@ class BotTests(unittest.TestCase):
         self.assertIsNone(ask.call_args.args[1])
         self.assertIn("Чёрный кофе", ask.call_args.args[2][0]["text"])
         self.assertIn("Чёрный кофе", tg.send.call_args.args[1])
+        self.assertFalse(tg.send.call_args.kwargs["markdown"])
         stale, _ = send(20, 7, "Убери мои предпочтения по напиткам", "forget", 1)
         self.assertEqual(len(ask.call_args.args[2]), 1)
         send(20, 8, "Передумал", answer="Хорошо")
@@ -262,7 +263,7 @@ class BotTests(unittest.TestCase):
         ask.return_value = ("abc", {"text": "/settings", "files": []}, 23)
         app.handle(message(10, 3, document={"file_id": "doc", "file_name": "/usage"}))
         self.assertEqual(ask.call_args.args[3]["style"], "short")
-        tg.send.assert_called_with(10, "/settings")
+        tg.send.assert_called_with(10, "/settings", markdown=True)
         self.assertEqual(admin.settings(app.db)["style"], "short")
         app.ids.remove(20)
         click(20, 20, "style:long")
@@ -439,7 +440,7 @@ class BotTests(unittest.TestCase):
             app.handle(photo)
             app.handle(message(a, 5, text="revoked"))
             self.assertEqual(len(turns), count)
-            tg.send.assert_called_with(b, "answer " + str(count))
+            tg.send.assert_called_with(b, "answer " + str(count), markdown=True)
             app.db.close()
 
 
@@ -606,6 +607,42 @@ class PdfTests(unittest.TestCase):
 
 
 class TelegramTests(unittest.TestCase):
+    def test_rich_reply(self):
+        tg = Telegram("stub")
+        tg.call = Mock()
+        code = "```python\nprint(r'\\*\\*x\\*\\* < 3')\n```"
+        text = (r"🎨 • \*\*Flow Line Art\*\* — **Оп-арт**" + "\n# Графика\n> *Текст* и _курсив_\n"
+                "[Сайт](https://example.org) `<b>`\n" + code + "\n" + "я" * 4100)
+        expected = text.replace(r"\*\*Flow Line Art\*\*", "**Flow Line Art**")
+        tg.send(9, text, markdown=True)
+        tg.call.assert_called_once_with("sendRichMessage", chat_id=9, rich_message={"markdown": expected})
+        tg.send(9, "**Текст** <tg-button> ![фото](https://example.org/a.jpg)", markdown=True)
+        rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
+        self.assertNotIn("<tg-button", rich)
+        self.assertNotIn("![", rich)
+        tg.send(9, "**запись памяти**")
+        self.assertEqual(tg.call.call_args.args[0], "sendMessage")
+        for sample in ("просто текст", "## " + "x" * 32768, "`<tg-button>`"):
+            tg.call.reset_mock()
+            tg.send(9, sample, markdown=True)
+            self.assertTrue(all(c.args[0] == "sendMessage" for c in tg.call.call_args_list))
+            self.assertEqual("".join(c.kwargs["text"] for c in tg.call.call_args_list), sample)
+
+    def test_rich_fallback(self):
+        tg = Telegram("stub")
+        text = "**" + "я" * 4100 + "**"
+        tg.call = Mock(side_effect=[TelegramError(400), True, True])
+        tg.send(9, text, markdown=True)
+        first, *rest = tg.call.call_args_list
+        self.assertEqual(first.args[0], "sendRichMessage")
+        self.assertTrue(all(c.args[0] == "sendMessage" for c in rest))
+        self.assertEqual("".join(c.kwargs["text"] for c in rest), text)
+        for error in (TelegramError(403), OSError("offline")):
+            tg.call = Mock(side_effect=error)
+            with self.assertRaises(type(error)):
+                tg.send(9, text, markdown=True)
+            tg.call.assert_called_once()
+
     @patch("telegram_api.HTTPSConnection")
     def test_pdf_and_photo_wire_format(self, connection):
         tg, conn = Telegram("stub"), connection.return_value

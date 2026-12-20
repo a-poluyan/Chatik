@@ -313,6 +313,8 @@ class Bot:
                         reply.update(memory_result(memory, changes))
                     except ValueError:
                         reply["text"] = "Память не изменена. Уточните, с какой записью нужно работать."
+            if not changes or "offer" in reply:
+                reply["markdown"] = True
             if memory and (refresh or "offer" in reply):
                 applied = None if "offer" in reply else thread_id
                 self.db.execute("UPDATE memory SET applied_thread=? WHERE uid=?", (applied, uid))
@@ -326,7 +328,8 @@ class Bot:
             elif "parse_mode" in reply:
                 self.tg.call("sendMessage", chat_id=uid, text=reply["text"], parse_mode=reply["parse_mode"])
             elif reply["text"].strip() or not (reply.get("files") or reply.get("photos") or "offer" in reply):
-                self.tg.send(uid, reply["text"].strip() or "Codex завершил работу без текста.")
+                text = reply["text"].strip() or "Codex завершил работу без текста."
+                self.tg.send(uid, text, markdown=reply.get("markdown", False))
             # Передаём только содержимое ответа. Никогда не открываем путь из ответа модели.
             files = reply.get("files", [])
             if isinstance(files, str):  # Старая версия сохраняла абсолютный путь к папке.

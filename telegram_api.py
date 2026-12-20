@@ -9,6 +9,8 @@ from http.client import HTTPSConnection
 DOWNLOAD_MB, UPLOAD_MB = 20, 50
 DOWNLOAD_LIMIT = DOWNLOAD_MB * 1024 * 1024
 UPLOAD_LIMIT = UPLOAD_MB * 1024 * 1024
+RICH_LIMIT = 32768
+MARKUP = re.compile(r"^[ \t]*(?:#{1,6}\s|>|[-+]\s)|[*`]|(?<!\w)_(?=\S)|\]\(|~~", re.MULTILINE)
 
 
 class TelegramError(Exception):
@@ -58,7 +60,14 @@ class Telegram:
     def poll(self, offset):
         return self.call("getUpdates", offset=offset, timeout=30, allowed_updates=["message", "callback_query"])
 
-    def send(self, uid, text):
+    def send(self, uid, text, *, markdown=False):
+        if markdown and (rich := reply_markdown(text)):
+            try:
+                return self.call("sendRichMessage", chat_id=uid, rich_message={"markdown": rich})
+            except TelegramError as exc:
+                # Только явный отказ. После сетевого сбоя сообщение уже могло дойти.
+                if exc.status not in (400, 404):
+                    raise
         for start in range(0, len(text), 4000):
             part = text[start:start + 4000]
             if part.strip():
@@ -79,6 +88,22 @@ class Telegram:
         if "file_size" in meta and len(data) != meta["file_size"]:
             raise OSError("Incomplete download")
         return data
+
+
+def reply_markdown(text):
+    """Подготовить ответ для Rich Markdown или оставить обычную доставку."""
+    if len(text) > RICH_LIMIT or not MARKUP.search(text):
+        return None
+    parts = re.split(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)", text)
+    for i in range(0, len(parts), 2):
+        # Код оставляем как есть. В тексте не включаем HTML и загрузку медиа.
+        plain = parts[i].replace("<", "&lt;").replace("![", "&#33;[")
+        parts[i] = re.sub(r"\\\*\\\*([^*\n]+?)\\\*\\\*", r"**\1**", plain)
+    rich = "".join(parts)
+    # При неоднозначных границах кода не разрешаем модели создавать кнопки и вложения.
+    if re.search(r"!\[|<(?:tg-|img\b|video\b|audio\b)", rich, re.IGNORECASE):
+        return None
+    return rich
 
 
 def multipart(uid, key, name, data):
