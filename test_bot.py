@@ -33,8 +33,9 @@ class BotTests(unittest.TestCase):
         self.addCleanup(app.db.close)
         original = "  План:\n• **Тема**\n• Эскиз.  "
         ask.return_value = ("abc", {"text": original, "photos": ["invalid"]}, 3)
-        block = {"type": "paragraph", "text": "План:\n• Тема\n• Эскиз."}
-        result = {"rich_message": {"blocks": [block]}, "chat": {"id": 20}, "from": {"username": "private"}}
+        visible = original.replace("**", "") + "\nНе удалось получить прямую ссылку на фотографию."
+        bold = {"type": "bold", "offset": 10, "length": 4}
+        result = {"text": visible, "entities": [bold], "chat": {"id": 20}, "from": {"username": "private"}}
         tg.call = Mock(return_value=result)
         with patch("bot.time.time", return_value=100):
             app.handle(message(20, 1, text="вопрос"))
@@ -43,9 +44,10 @@ class BotTests(unittest.TestCase):
         self.assertEqual(record["original"], original)
         self.assertNotIn("вопрос", str(record))
         sent, = record["delivery"]
-        self.assertEqual(sent["method"], "sendRichMessage")
-        self.assertTrue(sent["sent"].startswith("  План:  \n• **Тема**  \n• Эскиз."))
-        self.assertEqual(sent["telegram"], {"rich_message": {"blocks": [block]}})
+        self.assertEqual(sent["method"], "sendMessage")
+        self.assertEqual(sent["sent"], visible)
+        self.assertEqual(sent["entities"], [bold])
+        self.assertEqual(sent["telegram"], {"text": visible, "entities": [bold]})
 
         with patch("bot.time.time", return_value=200):
             app.send_text(10, {"text": "Поздно", "markdown": True})
@@ -634,61 +636,69 @@ class PdfTests(unittest.TestCase):
 
 
 class TelegramTests(unittest.TestCase):
-    def test_rich_reply(self):
+    def test_reply_entities(self):
         tg = Telegram("stub")
         tg.call = Mock()
-        code = "```python\nprint(r'\\*\\*x\\*\\* < 3')\n```"
-        text = (r"🎨 • \*\*Flow Line Art\*\* — **Оп-арт**" + "\n# Графика\n> *Текст* и _курсив_\n"
-                "[Сайт](https://example.org) `<b>`\n" + code + "\n" + "я" * 4100)
-        expected = text.replace(r"\*\*Flow Line Art\*\*", "**Flow Line Art**")
-        before, after = expected.split(code)
-        expected = before.replace("\n", "  \n") + code + after.replace("\n", "  \n")
+        code = "print(r'\\*\\*x\\*\\* < 3')"
+        text = (r"🎨 • \*\*Графика\*\* — **Линии**" + "\n# Заголовок\n> *Текст* и _курсив_\n"
+                "[Сайт](https://example.org) `<b>` ~~было~~\n```python\n" + code + "\n```")
         tg.send(9, text, markdown=True)
-        tg.call.assert_called_once_with("sendRichMessage", chat_id=9, rich_message={"markdown": expected})
-        tg.send(9, "**Текст** <tg-button> ![фото](https://example.org/a.jpg)", markdown=True)
-        rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
-        self.assertNotIn("<tg-button", rich)
-        self.assertNotIn("![", rich)
-        tg.send(9, "**запись памяти**")
+        args = tg.call.call_args.kwargs
         self.assertEqual(tg.call.call_args.args[0], "sendMessage")
-        for sample in ("просто текст", "## " + "x" * 32768, "`<tg-button>`"):
-            tg.call.reset_mock()
-            tg.send(9, sample, markdown=True)
-            self.assertTrue(all(c.args[0] == "sendMessage" for c in tg.call.call_args_list))
-            self.assertEqual("".join(c.kwargs["text"] for c in tg.call.call_args_list), sample)
+        self.assertNotIn("parse_mode", args)
+        self.assertEqual(args["text"], "🎨 • Графика — Линии\nЗаголовок\nТекст и курсив\nСайт <b> было\n" + code)
+        entities = args["entities"]
+        self.assertEqual(entities[0], {"type": "bold", "offset": 5, "length": 7})
+        raw = args["text"].encode("utf-16-le")
+        spans = [(e["type"], raw[2 * e["offset"]:2 * (e["offset"] + e["length"])].decode("utf-16-le"))
+                 for e in entities]
+        self.assertEqual(spans, [("bold", "Графика"), ("bold", "Линии"), ("bold", "Заголовок"),
+                                 ("blockquote", "Текст и курсив"), ("italic", "Текст"), ("italic", "курсив"),
+                                 ("text_link", "Сайт"), ("code", "<b>"), ("strikethrough", "было"), ("pre", code)])
+        self.assertEqual(entities[6]["url"], "https://example.org")
+        self.assertEqual(entities[-1]["language"], "python")
+
+    def test_literal_text_and_media(self):
+        tg = Telegram("stub")
+        tg.call = Mock()
+        text = "snake_case 2 * 3 * 4 <tg-button> ![фото](https://example.org/a.jpg) [x](tg://user)"
+        for sample, markdown in ((text, True), ("**запись памяти**", False), ("**нет пары", True),
+                                 ("2**3 + 4**5 и https://example.org/_id_/a", True)):
+            tg.send(9, sample, markdown=markdown)
+            tg.call.assert_called_with("sendMessage", chat_id=9, text=sample, link_preview_options={"is_disabled": True})
 
     def test_preserve_model_lines(self):
         tg = Telegram("stub")
         tg.call = Mock()
-        for gap in ("\n", "\n\n"):
-            for marker in ("• ", "- "):
-                text = "План:" + gap + marker + "**Тема**\n" + marker + "Эскиз.\n\nИтог."
+        for gap in ("\n", "\n\n", "\n\n\n"):
+            for marker in ("• ", "- ", "* ", "+ ", "1. ", "3) "):
+                text = ("🥞 **Заголовок**" + gap + "**Список:**\n" + marker + "Первый\n  • Детали\n"
+                        + marker + "Второй\n\n**Шаги:**\n1. Начало\n2. Конец\n\n**Совет:** готово.")
                 tg.send(9, text, markdown=True)
-                rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
-                self.assertEqual(rich.replace("  \n", "\n"), text)
-                self.assertIn("**Тема**  \n" + marker, rich)
-                self.assertIn("Эскиз.\n\nИтог.", rich)
-
-        tg.send(9, "**План:**\n  • Пункт\n\nИтог.", markdown=True)
-        rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
-        self.assertEqual(rich, "**План:**  \n\u00a0\u00a0• Пункт\n\nИтог.")
+                args = tg.call.call_args.kwargs
+                self.assertEqual(tg.call.call_args.args[0], "sendMessage")
+                self.assertEqual(args["text"], text.replace("**", ""))
+                self.assertEqual([e["type"] for e in args["entities"]], ["bold"] * 4)
         text = "  План:\n\n• Тема.\n  • Детали.\n\n• Эскиз. • Итог.  "
         tg.send(9, text, markdown=True)
         self.assertEqual(tg.call.call_args.kwargs["text"], text)
-        self.assertEqual(tg.call.call_args.args[0], "sendMessage")
 
-    def test_rich_fallback(self):
+    def test_long_entities_and_fallback(self):
         tg = Telegram("stub")
-        text = "**" + "я" * 4100 + "**"
-        tg.call = Mock(side_effect=[TelegramError(400), {"text": text[:4000]}, {"text": text[4000:]}])
+        body = "🙂" * 4100
+        text = "**" + body + "**"
+        tg.call = Mock(side_effect=[{}, TelegramError(400), {"text": body[4000:]}])
         trace = []
         tg.send(9, text, markdown=True, trace=trace)
-        self.assertEqual(trace[0]["error"], 400)
-        self.assertEqual("".join(p["telegram"]["text"] for p in trace[1:]), text)
-        first, *rest = tg.call.call_args_list
-        self.assertEqual(first.args[0], "sendRichMessage")
-        self.assertTrue(all(c.args[0] == "sendMessage" for c in rest))
-        self.assertEqual("".join(c.kwargs["text"] for c in rest), text)
+        first, second, retry = tg.call.call_args_list
+        self.assertEqual(first.kwargs["text"] + second.kwargs["text"], body)
+        for part in (first, second):
+            self.assertEqual(part.kwargs["entities"], [{"type": "bold", "offset": 0,
+                                                       "length": 2 * len(part.kwargs["text"])}])
+        self.assertEqual(trace[1]["error"], 400)
+        self.assertEqual(trace[2]["telegram"]["text"], second.kwargs["text"])
+        self.assertEqual(retry.kwargs["text"], second.kwargs["text"])
+        self.assertNotIn("entities", retry.kwargs)
         for error in (TelegramError(403), OSError("offline")):
             tg.call = Mock(side_effect=error)
             with self.assertRaises(type(error)):

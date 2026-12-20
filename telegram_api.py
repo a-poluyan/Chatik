@@ -9,8 +9,20 @@ from http.client import HTTPSConnection
 DOWNLOAD_MB, UPLOAD_MB = 20, 50
 DOWNLOAD_LIMIT = DOWNLOAD_MB * 1024 * 1024
 UPLOAD_LIMIT = UPLOAD_MB * 1024 * 1024
-RICH_LIMIT = 32768
-MARKUP = re.compile(r"^[ \t]*(?:#{1,6}\s|>|[-+]\s)|[*`]|(?<!\w)_(?=\S)|\]\(|~~", re.MULTILINE)
+
+# Пробелы, пустые строки и маркеры списков остаются текстом.
+MARKUP = re.compile(
+    r"^(?P<fence>```|~~~)(?P<language>[\w+.-]*)[ \t]*\r?\n(?P<pre>[\s\S]*?)\r?\n(?P=fence)[ \t]*(?=\r?$)"
+    r"|^#{1,6}[ \t](?P<heading>[^\r\n]+)"
+    r"|^>[ \t](?P<blockquote>[^\r\n]+)"
+    r"|`(?P<code>[^`\r\n]+)`"
+    r"|(?<!!)\[(?P<label>[^\[\]\r\n]+)\]\((?P<url>https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)"
+    r"|(?P<literal>https?://[^\s<>]+|^[*_]{3,}(?=[ \t]*\r?$))"
+    r"|(?<![\w*\\])(?P<strong>\*\*|\\\*\\\*|__)(?=\S)(?P<bold>[^\r\n]+?)(?<!\s)(?P=strong)(?![\w*_])"
+    r"|(?<![\w*\\])(?P<em>[*_])(?=[^\s*_])(?P<italic>[^\r\n]+?)(?<!\s)(?P=em)(?![\w*_])"
+    r"|~~(?=\S)(?P<strikethrough>[^\r\n]+?)(?<!\s)~~",
+    re.MULTILINE,
+)
 
 
 class TelegramError(Exception):
@@ -61,31 +73,42 @@ class Telegram:
         return self.call("getUpdates", offset=offset, timeout=30, allowed_updates=["message", "callback_query"])
 
     def send(self, uid, text, *, markdown=False, trace=None):
-        def post(method, **fields):
+        def post(part, marks=None):
+            fields = {"entities": marks} if marks else {}
             if trace is not None:
-                attempt = {"method": method, "sent": fields.get("text") or fields["rich_message"]["markdown"]}
+                attempt = {"method": "sendMessage", "sent": part, **diagnostic_text(fields)}
                 trace.append(attempt)
             try:
-                result = self.call(method, chat_id=uid, **fields)
+                result = self.call("sendMessage", chat_id=uid, text=part,
+                                   link_preview_options={"is_disabled": True}, **fields)
             except Exception as exc:
                 if trace is not None:
                     attempt["error"] = exc.status if isinstance(exc, TelegramError) else type(exc).__name__
                 raise
             if trace is not None:
                 attempt["telegram"] = diagnostic_text(result)
-            return result
 
-        if markdown and (rich := reply_markdown(text)):
-            try:
-                return post("sendRichMessage", rich_message={"markdown": rich})
-            except TelegramError as exc:
-                # Только явный отказ. После сетевого сбоя сообщение уже могло дойти.
-                if exc.status not in (400, 404):
-                    raise
+        text, entities = reply_entities(text) if markdown else (text, [])
+        base = 0
         for start in range(0, len(text), 4000):
             part = text[start:start + 4000]
-            if part.strip():
-                post("sendMessage", text=part, link_preview_options={"is_disabled": True})
+            end = base + utf16_len(part)
+            marks = []
+            for entity in entities:
+                left = max(base, entity["offset"])
+                right = min(end, entity["offset"] + entity["length"])
+                if left < right:
+                    marks.append(dict(entity, offset=left - base, length=right - left))
+            base = end
+            if not part.strip():
+                continue
+            try:
+                post(part, marks)
+            except TelegramError as exc:
+                # Только явный отказ. После сетевого сбоя сообщение уже могло дойти.
+                if exc.status != 400 or not marks:
+                    raise
+                post(part)
 
     def download(self, attachment):
         if attachment.get("file_size", 0) > DOWNLOAD_LIMIT:
@@ -104,35 +127,62 @@ class Telegram:
         return data
 
 
-def diagnostic_text(value):
-    """Только текст и разметка, без адресата, отправителя и метаданных профиля."""
-    if isinstance(value, list):
-        return [diagnostic_text(item) for item in value]
-    if isinstance(value, dict):
-        return {k: diagnostic_text(v) for k, v in value.items()
-                if k in ("text", "entities", "rich_message", "blocks", "type", "offset", "length",
-                         "items", "cells", "rows", "language", "size")}
-    return value
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
 
 
-def reply_markdown(text):
-    """Подготовить ответ для Rich Markdown или оставить обычную доставку."""
-    if len(text) > RICH_LIMIT or not MARKUP.search(text):
-        return None
-    parts = re.split(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)", text)
-    for i in range(0, len(parts), 2):
-        # Код оставляем как есть. В тексте не включаем HTML и загрузку медиа.
-        plain = parts[i].replace("<", "&lt;").replace("![", "&#33;[")
-        # В Rich Markdown одиночный перенос без двух пробелов превращается в пробел.
-        plain = re.sub(r"(?<![\r\n\\])(?<!  )(\r?\n)(?!\r?\n)", r"  \1", plain)
-        # Telegram убирает обычные пробелы в начале строки перед маркером.
-        plain = re.sub(r"(?m)^[ \t]+(?=• )", lambda m: "\u00a0" * len(m[0].expandtabs(4)), plain)
-        parts[i] = re.sub(r"\\\*\\\*([^*\n]+?)\\\*\\\*", r"**\1**", plain)
-    rich = "".join(parts)
-    # При неоднозначных границах кода не разрешаем модели создавать кнопки и вложения.
-    if re.search(r"!\[|<(?:tg-|img\b|video\b|audio\b)", rich, re.IGNORECASE):
-        return None
-    return rich
+def reply_entities(text):
+    """Снять разметку, считая позиции Telegram по уже видимому тексту."""
+    parts, entities = [], []
+    offset = 0
+
+    def append(value):
+        nonlocal offset
+        parts.append(value)
+        offset += utf16_len(value)
+
+    def render(source, depth=0):
+        pos = 0
+        for match in MARKUP.finditer(source):
+            append(source[pos:match.start()])
+            pos = match.end()
+            kind = match.lastgroup
+            value = match[kind]
+            if kind == "literal":
+                append(value)
+                continue
+            extra = {}
+            if kind == "heading":
+                kind = "bold"
+            elif kind == "url":
+                extra["url"] = value
+                kind, value = "text_link", match["label"]
+            elif kind == "pre" and match["language"]:
+                extra["language"] = match["language"]
+
+            start, first = offset, len(entities)
+            # ponytail: разбираем обычную вложенность, глубокую разметку оставляем текстом.
+            if kind in ("code", "pre") or depth >= 3:
+                append(value)
+            else:
+                render(value, depth + 1)
+            # Не оборачиваем код в стили и не дублируем их во вложенном тексте.
+            if offset > start and not any(e["type"] in (kind, "code", "pre") for e in entities[first:]):
+                entities.append(dict(type=kind, offset=start, length=offset - start, **extra))
+        append(source[pos:])
+
+    render(text)
+    entities.sort(key=lambda e: (e["offset"], -e["length"]))
+    return "".join(parts), entities
+
+
+def diagnostic_text(result):
+    """Только текст и разметка, без адресатов и метаданных профиля."""
+    data = {"text": result["text"]} if "text" in result else {}
+    if "entities" in result:
+        data["entities"] = [{k: e[k] for k in ("type", "offset", "length", "language") if k in e}
+                            for e in result["entities"]]
+    return data
 
 
 def multipart(uid, key, name, data):
