@@ -24,6 +24,33 @@ def message(uid, mid, **fields):
 
 
 class BotTests(unittest.TestCase):
+    @patch("bot.run_codex")
+    def test_reply_diagnostics(self, ask):
+        root, tg = self.workspace(), Telegram("stub")
+        log = root / "reply-diagnostics.jsonl"
+        (root / "reply-diagnostics.until").write_text("200", encoding="ascii")
+        app = bot.Bot(root, {10, 20}, tg, admin_id=10)
+        self.addCleanup(app.db.close)
+        original = "  План:\n• **Тема**\n• Эскиз.  "
+        ask.return_value = ("abc", {"text": original, "photos": ["invalid"]}, 3)
+        block = {"type": "paragraph", "text": "План:\n• Тема\n• Эскиз."}
+        result = {"rich_message": {"blocks": [block]}, "chat": {"id": 20}, "from": {"username": "private"}}
+        tg.call = Mock(return_value=result)
+        with patch("bot.time.time", return_value=100):
+            app.handle(message(20, 1, text="вопрос"))
+            app.handle(message(20, 2, text="/help"))
+        record = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(record["original"], original)
+        self.assertNotIn("вопрос", str(record))
+        sent, = record["delivery"]
+        self.assertEqual(sent["method"], "sendRichMessage")
+        self.assertTrue(sent["sent"].startswith("  План:  \n• **Тема**  \n• Эскиз."))
+        self.assertEqual(sent["telegram"], {"rich_message": {"blocks": [block]}})
+
+        with patch("bot.time.time", return_value=200):
+            app.send_text(10, {"text": "Поздно", "markdown": True})
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8")), record)
+
     def test_allowlist(self):
         for size in (1, 2, 7, 100):
             ids = set(range(1, size + 1))
@@ -614,6 +641,8 @@ class TelegramTests(unittest.TestCase):
         text = (r"🎨 • \*\*Flow Line Art\*\* — **Оп-арт**" + "\n# Графика\n> *Текст* и _курсив_\n"
                 "[Сайт](https://example.org) `<b>`\n" + code + "\n" + "я" * 4100)
         expected = text.replace(r"\*\*Flow Line Art\*\*", "**Flow Line Art**")
+        before, after = expected.split(code)
+        expected = before.replace("\n", "  \n") + code + after.replace("\n", "  \n")
         tg.send(9, text, markdown=True)
         tg.call.assert_called_once_with("sendRichMessage", chat_id=9, rich_message={"markdown": expected})
         tg.send(9, "**Текст** <tg-button> ![фото](https://example.org/a.jpg)", markdown=True)
@@ -628,11 +657,34 @@ class TelegramTests(unittest.TestCase):
             self.assertTrue(all(c.args[0] == "sendMessage" for c in tg.call.call_args_list))
             self.assertEqual("".join(c.kwargs["text"] for c in tg.call.call_args_list), sample)
 
+    def test_preserve_model_lines(self):
+        tg = Telegram("stub")
+        tg.call = Mock()
+        for gap in ("\n", "\n\n"):
+            for marker in ("• ", "- "):
+                text = "План:" + gap + marker + "**Тема**\n" + marker + "Эскиз.\n\nИтог."
+                tg.send(9, text, markdown=True)
+                rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
+                self.assertEqual(rich.replace("  \n", "\n"), text)
+                self.assertIn("**Тема**  \n" + marker, rich)
+                self.assertIn("Эскиз.\n\nИтог.", rich)
+
+        tg.send(9, "**План:**\n  • Пункт\n\nИтог.", markdown=True)
+        rich = tg.call.call_args.kwargs["rich_message"]["markdown"]
+        self.assertEqual(rich, "**План:**  \n\u00a0\u00a0• Пункт\n\nИтог.")
+        text = "  План:\n\n• Тема.\n  • Детали.\n\n• Эскиз. • Итог.  "
+        tg.send(9, text, markdown=True)
+        self.assertEqual(tg.call.call_args.kwargs["text"], text)
+        self.assertEqual(tg.call.call_args.args[0], "sendMessage")
+
     def test_rich_fallback(self):
         tg = Telegram("stub")
         text = "**" + "я" * 4100 + "**"
-        tg.call = Mock(side_effect=[TelegramError(400), True, True])
-        tg.send(9, text, markdown=True)
+        tg.call = Mock(side_effect=[TelegramError(400), {"text": text[:4000]}, {"text": text[4000:]}])
+        trace = []
+        tg.send(9, text, markdown=True, trace=trace)
+        self.assertEqual(trace[0]["error"], 400)
+        self.assertEqual("".join(p["telegram"]["text"] for p in trace[1:]), text)
         first, *rest = tg.call.call_args_list
         self.assertEqual(first.args[0], "sendRichMessage")
         self.assertTrue(all(c.args[0] == "sendMessage" for c in rest))

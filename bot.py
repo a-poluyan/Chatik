@@ -245,6 +245,9 @@ class Bot:
         # Один активный запрос подтверждения на аккаунт. После перезапуска кнопки устаревают.
         self.offers = {}
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.diagnostics_until = 0
+        with suppress(OSError, ValueError):
+            self.diagnostics_until = int((self.root / "reply-diagnostics.until").read_text("ascii"))
         self.db = sqlite3.connect(self.root / "dialogs.sqlite")
         self.db.row_factory = sqlite3.Row
         self.db.execute("""CREATE TABLE IF NOT EXISTS dialogs (
@@ -290,6 +293,7 @@ class Bot:
                 if thread_id and not row["media_ready"]:
                     options["upgrade_media"] = True
                 thread_id, reply, tokens = run_codex(cwd, thread_id, inputs, options)
+                model_text = reply["text"]
                 try:
                     prepare_attachments(reply, source)
                 except CodexNotice as exc:
@@ -315,11 +319,32 @@ class Bot:
                         reply["text"] = "Память не изменена. Уточните, с какой записью нужно работать."
             if not changes or "offer" in reply:
                 reply["markdown"] = True
+                if model_text != reply["text"] and time.time() < self.diagnostics_until:
+                    reply["model_text"] = model_text
             if memory and (refresh or "offer" in reply):
                 applied = None if "offer" in reply else thread_id
                 self.db.execute("UPDATE memory SET applied_thread=? WHERE uid=?", (applied, uid))
             return thread_id, reply, tokens, True
         return thread_id, {"text": error}, None, memory_ready
+
+    def send_text(self, uid, reply):
+        text = reply["text"] if reply["text"].strip() else "Codex завершил работу без текста."
+        markdown = reply.get("markdown", False)
+        if not markdown or time.time() >= self.diagnostics_until:
+            return self.tg.send(uid, text, markdown=markdown)
+
+        record = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "original": reply.get("model_text", reply["text"]), "delivery": []}
+        try:
+            self.tg.send(uid, text, markdown=True, trace=record["delivery"])
+        finally:
+            # Сбой диагностики не должен приводить к повторной доставке.
+            if time.time() < self.diagnostics_until:
+                try:
+                    with (self.root / "reply-diagnostics.jsonl").open("a", encoding="utf-8") as log:
+                        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                except (OSError, ValueError, TypeError):
+                    logging.warning("Не удалось записать диагностику ответа.")
 
     def deliver(self, uid, reply):
         try:
@@ -328,8 +353,7 @@ class Bot:
             elif "parse_mode" in reply:
                 self.tg.call("sendMessage", chat_id=uid, text=reply["text"], parse_mode=reply["parse_mode"])
             elif reply["text"].strip() or not (reply.get("files") or reply.get("photos") or "offer" in reply):
-                text = reply["text"].strip() or "Codex завершил работу без текста."
-                self.tg.send(uid, text, markdown=reply.get("markdown", False))
+                self.send_text(uid, reply)
             # Передаём только содержимое ответа. Никогда не открываем путь из ответа модели.
             files = reply.get("files", [])
             if isinstance(files, str):  # Старая версия сохраняла абсолютный путь к папке.
