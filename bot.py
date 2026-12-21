@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import admin
-from codex_cli import CodexNotice, run_codex
+from codex_cli import CodexNotice, cli_environment, run_codex
 from telegram_api import DOWNLOAD_MB, UPLOAD_LIMIT, FileTooLarge, Telegram, TelegramError
 
 HELP = """Задайте вопрос или просто пообщайтесь со мной как с другом или помощником.
@@ -540,6 +540,17 @@ class Bot:
                 time.sleep(5)
 
 
+def start_alice(data):
+    if (data / "alice" / "config.json").is_file():
+        try:
+            return subprocess.Popen(
+                [sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("alice.py")), "--data", str(data)],
+                env=cli_environment(), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            logging.error("Не удалось запустить Чатик для Алисы. %s", type(exc).__name__)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -566,12 +577,16 @@ def main():
     bot = Bot(root, ids, Telegram(token), admin_id)
     logging.basicConfig(filename=root / "chatik.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    voice = start_alice(root.parent)
     try:
         bot.serve()
     except KeyboardInterrupt:
         pass
     finally:
         bot.db.close()
+        if voice and voice.poll() is None:
+            voice.terminate()
+            voice.wait(timeout=5)
 
 
 if __name__ == "__main__":

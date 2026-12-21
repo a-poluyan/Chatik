@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 from codex_cli import cli_info
 
-TITLES = {"model": "Модель", "effort": "Усилие", "style": "Длина ответа"}
+TITLES = {"model": "Модель Telegram", "effort": "Усилие Telegram", "style": "Длина ответа Telegram",
+          "voice_model": "Модель Станции", "voice_effort": "Усилие Станции"}
 RULES_LIMIT = 1800
 LENGTH = {"auto": "По ситуации", "short": "Кратко", "long": "Подробно"}
 EFFORT = {"minimal": "Минимальное", "low": "Низкое", "medium": "Среднее",
@@ -16,6 +17,10 @@ EFFORT = {"minimal": "Минимальное", "low": "Низкое", "medium": 
 def setup(db):
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        # Один раз переносим действующие настройки в независимый профиль Станции.
+        current = settings(db)
+        db.executemany("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                       [("voice_model", current["model"]), ("voice_effort", current["effort"])])
         db.execute("""CREATE TABLE IF NOT EXISTS usage (
             uid INTEGER, folder TEXT, messages INTEGER NOT NULL, tokens INTEGER,
             PRIMARY KEY (uid, folder))""")
@@ -28,9 +33,18 @@ def record(db, uid, folder, tokens):
         tokens=coalesce(excluded.tokens,tokens)""", (uid, folder, tokens))
 
 
-def settings(db):
+def _all_settings(db):
     return {"model": "gpt-6.1-terra", "effort": "low", "style": "auto",
             **dict(db.execute("SELECT key,value FROM settings"))}
+
+
+def settings(db, *, voice=False):
+    opts = _all_settings(db)
+    for key in ("model", "effort"):
+        station = opts.pop("voice_" + key, opts[key])
+        if voice:
+            opts[key] = station
+    return opts
 
 
 def models(cwd):
@@ -76,13 +90,13 @@ def rules_preview(text, ticket):
 
 
 def label(key, value):
-    if key == "model":
+    if key in ("model", "voice_model"):
         return value.replace("-", " ").title().replace("Gpt ", "GPT-", 1)
     return (LENGTH if key == "style" else EFFORT).get(value, value)
 
 
 def menu(db, cwd, action="home"):
-    opts = settings(db)
+    opts = _all_settings(db)
     if action == "close":
         return {"text": "Настройки закрыты. Открыть снова — /settings."}
     if action == "rules":
@@ -100,25 +114,30 @@ def menu(db, cwd, action="home"):
                            [[button("Отмена", "rules")]])
     key, _, value = action.partition(":")
     if key in TITLES:
+        prefix = "voice_" if key.startswith("voice_") else ""
+        field = key.removeprefix(prefix)
         available = {} if key == "style" else models(cwd)
-        choices = {"model": available, "effort": available.get(opts["model"], []), "style": LENGTH}[key]
+        choices = {"model": available, "effort": available.get(opts[prefix + "model"], []), "style": LENGTH}[field]
         if not value:
             rows = [[button(("✓ " if item == opts[key] else "") + label(key, item), f"{key}:{item}")]
                     for item in choices]
             rows.append([button("‹ Назад", "home")])
-            return {"text": TITLES[key] + " · выбор применяется сразу для всех аккаунтов.",
+            return {"text": TITLES[key] + " · со следующего запроса.",
                     "reply_markup": {"inline_keyboard": rows}}
         if value not in choices:
             raise ValueError("Invalid choice")
-        opts[key] = value
-        if key == "model" and opts["effort"] not in available[value]:
-            opts["effort"] = available[value][0]
+        changes = {key: value}
+        effort = prefix + "effort"
+        if field == "model" and opts[effort] not in available[value]:
+            changes[effort] = available[value][0]
         with db:
-            db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", opts.items())
+            db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)", changes.items())
+        opts.update(changes)
     rows = [[button(f"{title} · {label(k, opts[k])}  ›", k)] for k, title in TITLES.items()]
     rows.append([button("Общие правила  ›", "rules")])
     rows.append([button("Расход", "usage"), button("Закрыть", "close")])
-    return {"text": "Настройки Chatik\nДействуют для всех аккаунтов со следующего запроса. История сохраняется.",
+    return {"text": "Настройки Chatik\nМодель и усилие выбираются отдельно для Telegram и Станции. "
+                    "Изменения действуют со следующего запроса. История сохраняется.",
             "reply_markup": {"inline_keyboard": rows}}
 
 

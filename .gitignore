@@ -7,6 +7,8 @@
 .codex/
 codex/
 .telegram-codex/
+alice/*.json
+alice/voice/
 auth.json
 sessions/
 *.jsonl
