@@ -201,7 +201,8 @@ class AliceTests(unittest.TestCase):
                                                                  ("rules", "Просто."), ("style", "short")])
             admin.setup(db)
             telegram = admin.settings(db)
-            self.assertEqual(admin.settings(db, voice=True), telegram)
+            voice = {**telegram, "rules": admin.VOICE_PROMPT}
+            self.assertEqual(admin.settings(db, voice=True), voice)
             home = admin.menu(db, self.data, "voice_model:luna")
             buttons = {b["callback_data"]: b["text"] for r in home["reply_markup"]["inline_keyboard"] for b in r}
             self.assertIn("Luna", buttons["voice_model"])
@@ -211,14 +212,101 @@ class AliceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     admin.menu(db, self.data, action)
             admin.setup(db)
-            station = {**telegram, "model": "luna", "effort": "low"}
+            station = {**voice, "model": "luna", "effort": "low"}
             self.assertEqual(admin.settings(db, voice=True), station)
             admin.menu(db, self.data, "effort:low")
             admin.menu(db, self.data, "model:luna")
             admin.menu(db, self.data, "voice_model:astra")
             admin.menu(db, self.data, "voice_effort:medium")
-            self.assertEqual(admin.settings(db, voice=True), telegram)
-            self.assertEqual(admin.settings(db), station)
+            self.assertEqual(admin.settings(db, voice=True), voice)
+            self.assertEqual(admin.settings(db), {**telegram, "model": "luna", "effort": "low"})
+
+    @patch("bot.run_codex")
+    def test_station_prompt_editor(self, ask):
+        tg = Mock()
+        root = self.data / ".telegram-codex"
+        app = bot.Bot(root, {10, 20}, tg, admin_id=10)
+        self.addCleanup(app.db.close)
+        self.client.ask.return_value = "Ответ."
+
+        def send(mid, text, **fields):
+            app.handle({"from": {"id": 10}, "chat": {"type": "private", "id": 10},
+                        "message_id": mid, "text": text, **fields})
+            return tg.call.call_args.kwargs
+
+        def click(action, uid=10, chat=10):
+            app.callback({"from": {"id": uid}, "message": {"chat": {"type": "private", "id": chat},
+                          "message_id": 1}, "id": "q", "data": action})
+            return tg.call.call_args.kwargs if tg.call.called else {}
+
+        def buttons(panel):
+            return {b["text"].strip(" ›"): b["callback_data"]
+                    for row in panel["reply_markup"]["inline_keyboard"] for b in row}
+
+        with app.db:
+            app.db.execute("INSERT INTO settings VALUES ('rules','Только для Telegram')")
+            app.db.execute("INSERT INTO dialogs (uid,folder,thread,last_message) VALUES (20,'room','active',1)")
+        before = admin.settings(app.db)
+        for action in ("voice_rules", "voice_rules_edit", "voice_rules_reset"):
+            click(action, 20, 20)
+            click(action, 10, 20)
+        self.assertFalse(tg.mock_calls or app.editing_rules)
+        home = buttons(send(1, "/settings"))
+        self.assertEqual(home["Общие правила Telegram"], "rules")
+        panel = click(home["Общие правила Станции"])
+        self.assertIn(admin.VOICE_PROMPT, panel["text"])
+        self.assertNotIn(before["rules"], panel["text"])
+        self.assertNotIn("Сбросить", buttons(panel))
+        click(buttons(panel)["Изменить"])
+        send(2, "пересланное", forward_origin={})
+        self.assertIsNone(app.rules_draft)
+        custom = "🎤" + "я" * (admin.RULE_LIMITS["voice_rules"] - 2)
+        self.assertIn("слишком длинный", send(3, custom + "я")["text"])
+        self.assertIsNone(app.rules_draft)
+        discarded = send(4, "черновик")
+        click(buttons(discarded)["Отмена"])
+        click(buttons(discarded)["Сохранить"])
+        self.assertEqual(admin.settings(app.db, voice=True)["rules"], admin.VOICE_PROMPT)
+        click("voice_rules_edit")
+        preview = send(5, custom)
+        self.assertIn(custom, preview["text"])
+        save = buttons(preview)["Сохранить"]
+        self.assertNotIn(custom, save)
+        self.assertEqual(admin.settings(app.db, voice=True)["rules"], admin.VOICE_PROMPT)
+        click(save, 20, 20)
+        self.assertEqual(admin.settings(app.db, voice=True)["rules"], admin.VOICE_PROMPT)
+        panel = click(save)
+        self.assertIn(custom, panel["text"])
+        for view in (preview, panel, click("voice_rules_edit"), send(6, "   ")):
+            self.assertLessEqual(len(view["text"].encode("utf-16-le")) // 2, 4096)
+            block, = view["entities"]
+            self.assertEqual(block["length"], 3800)
+            self.assertEqual(view["text"].encode("utf-16-le")[2 * block["offset"]:],
+                             custom.encode("utf-16-le"))
+        click("voice_rules")
+        self.assertEqual(admin.settings(app.db), before)
+        self.assertEqual(app.db.execute("SELECT rules_dirty FROM dialogs WHERE uid=20").fetchone()[0], 0)
+        self.skill.handle(packet("первый"))
+        self.assertEqual(self.client.ask.call_args.args[1]["rules"], custom)
+        app.db.close()
+        app = bot.Bot(root, {10, 20}, tg, admin_id=10)
+        self.addCleanup(app.db.close)
+        self.assertIn(custom, click("voice_rules")["text"])
+        stale = buttons(click("voice_rules_reset"))["Сбросить"]
+        click("rules_edit")
+        tg_save = buttons(send(7, "Новый текст Telegram"))["Сохранить"]
+        click(stale)
+        click(tg_save)
+        self.assertEqual(admin.settings(app.db)["rules"], "Новый текст Telegram")
+        self.assertEqual(admin.settings(app.db, voice=True)["rules"], custom)
+        click(buttons(click("rules_reset"))["Сбросить"])
+        self.assertEqual(admin.settings(app.db, voice=True)["rules"], custom)
+        click(buttons(click("voice_rules_reset"))["Сбросить"])
+        self.skill.handle(packet("второй", mid=1))
+        self.assertEqual(self.client.ask.call_args.args[1]["rules"], admin.VOICE_PROMPT)
+        self.assertEqual(admin.settings(app.db)["rules"], "")
+        self.assertEqual(len(self.skill.history("speaker")), 2)
+        ask.assert_not_called()
 
     def test_station_menu_is_admin_only(self):
         tg = Mock()

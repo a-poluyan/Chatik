@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import admin
 from codex_cli import CodexNotice, cli_environment, run_codex
-from telegram_api import DOWNLOAD_MB, UPLOAD_LIMIT, FileTooLarge, Telegram, TelegramError
+from telegram_api import DOWNLOAD_MB, UPLOAD_LIMIT, FileTooLarge, Telegram, TelegramError, utf16_len
 
 HELP = """Задайте вопрос или просто пообщайтесь со мной как с другом или помощником.
 
@@ -240,7 +240,7 @@ class Bot:
     def __init__(self, root, ids, tg, admin_id=None):
         self.root, self.ids, self.tg = root.resolve(), ids, tg
         self.admin_id = admin_id
-        self.editing_rules = False
+        self.editing_rules = None
         self.rules_draft = None
         # Один активный запрос подтверждения на аккаунт. После перезапуска кнопки устаревают.
         self.offers = {}
@@ -400,10 +400,10 @@ class Bot:
         with self.db:
             self.db.execute("UPDATE dialogs SET pending=NULL WHERE uid=?", (uid,))
 
-    def preview_rules(self, text):
+    def preview_rules(self, key, text):
         ticket = uuid4().hex
-        self.rules_draft = (ticket, text)
-        return admin.rules_preview(text, ticket)
+        self.rules_draft = (ticket, key, text)
+        return admin.rules_preview(key, text, ticket)
 
     def callback(self, query):
         sender, message = query.get("from", {}), query.get("message", {})
@@ -413,6 +413,7 @@ class Bot:
             return
         action = query.get("data", "")
         verb, _, ticket = action.partition(":")
+        target, _, operation = action.rpartition("_")
         decision = verb in ("apply", "cancel")
         if not decision and uid != self.admin_id:
             return
@@ -423,7 +424,7 @@ class Bot:
                 self.tg.call("answerCallbackQuery", callback_query_id=query["id"], text="Предложение уже неактуально.")
             return
         if uid == self.admin_id:
-            self.editing_rules = False
+            self.editing_rules = None
             self.rules_draft = None
         with suppress(Exception):
             self.tg.call("answerCallbackQuery", callback_query_id=query["id"])
@@ -431,21 +432,22 @@ class Bot:
             if decision:
                 _, offer = self.offers.pop(uid)
                 reply = {"text": self.confirm(uid, offer) if verb == "apply" else "Отменено. Ничего не изменилось."}
-            elif action == "rules_reset":
-                reply = self.preview_rules("")
+            elif target in admin.RULE_TITLES and operation == "reset":
+                reply = self.preview_rules(target, "")
             elif draft:
-                admin.save_rules(self.db, draft[1])
-                reply = admin.menu(self.db, self.root, "rules")
-                notice = "Правила сохранены." if draft[1] else "Общие правила сброшены."
-                reply["text"] = notice + " Изменения действуют со следующего запроса.\n\n" + reply["text"]
+                _, key, text = draft
+                admin.save_rules(self.db, key, text)
+                notice = "Правила сохранены." if text else "Правила сброшены."
+                reply = admin.menu(self.db, self.root, key,
+                                   notice=notice + " Изменения действуют со следующего запроса.\n\n")
             elif action == "usage":
                 self.tg.send(uid, admin.usage(self.db, self.ids, uid, self.root))
                 return
             else:
                 reply = admin.menu(self.db, self.root, action)
             self.tg.call("editMessageText", chat_id=uid, message_id=message["message_id"], **reply)
-            if action == "rules_edit":
-                self.editing_rules = True
+            if target in admin.RULE_TITLES and operation == "edit":
+                self.editing_rules = target
         except TelegramError as exc:
             logging.warning("Не удалось обновить меню. Код %s", exc.status)
         except Exception as exc:
@@ -473,7 +475,7 @@ class Bot:
         if uid == self.admin_id:
             self.rules_draft = None
             if command in ("/settings", "/usage", "/help", "/start", "/new"):
-                self.editing_rules = False
+                self.editing_rules = None
         new_dialog = command == "/new" and direct_text(message)
         if command in ("/settings", "/usage") and uid != self.admin_id:
             return
@@ -488,12 +490,16 @@ class Bot:
         cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.db:
             if uid == self.admin_id and self.editing_rules:
-                if direct_text(message) and 0 < len(text.strip()) <= admin.RULES_LIMIT:
-                    reply = self.preview_rules(text.strip())
-                    self.editing_rules = False
+                key = self.editing_rules
+                content = text.strip()
+                length = utf16_len(content) if key == "voice_rules" else len(content)
+                if direct_text(message) and 0 < length <= admin.RULE_LIMITS[key]:
+                    reply = self.preview_rules(key, content)
+                    self.editing_rules = None
                 else:
-                    reply = admin.menu(self.db, self.root, "rules_edit")
-                    reply["text"] = "Нужен непустой текст без пересылок и вложений.\n\n" + reply["text"]
+                    notice = ("Текст слишком длинный. " if length > admin.RULE_LIMITS[key] else
+                              "Нужен непустой текст без пересылок и вложений. ")
+                    reply = admin.menu(self.db, self.root, key + "_edit", notice=notice + "\n\n")
             elif new_dialog:
                 reply = {"text": "Новый диалог. Личная память сохранена. Чтобы проверить её, спросите «Что помнишь?»."}
             elif command == "/new":
